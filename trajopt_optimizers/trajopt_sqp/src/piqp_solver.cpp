@@ -263,6 +263,10 @@ bool PIQPSolver::updateLinearConstraintsMatrix(const trajopt_ifopt::Jacobian& li
   return true;
 }
 
-bool PIQPSolver::setWarmStart(const QPProblem& /*qp_problem*/) { return true; }
+bool PIQPSolver::setWarmStart(const QPProblem& qp_problem)
+{
+  // PIQP owns its warm start internally. Still reject a mismatched model.
+  return detail::matchesWarmStart(*this, qp_problem);
+}
 
 }  // namespace trajopt_sqp

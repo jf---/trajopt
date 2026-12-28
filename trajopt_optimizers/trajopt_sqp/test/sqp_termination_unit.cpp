@@ -38,6 +38,7 @@ TRAJOPT_IGNORE_WARNINGS_POP
 #include <trajopt_ifopt/variable_sets/nodes_variables.h>
 #include <trajopt_ifopt/variable_sets/var.h>
 #include <trajopt_sqp/osqp_eigen_solver.h>
+#include <trajopt_sqp/piqp_solver.h>
 #include <trajopt_sqp/trajopt_qp_problem.h>
 #include <trajopt_sqp/trust_region_sqp_solver.h>
 #include <trajopt_sqp/types.h>
@@ -141,4 +142,21 @@ TEST_F(SQPTermination, InvalidOnlineBoxIsNotConvergence)  // NOLINT
   solver.runTrustRegionLoop();
   EXPECT_EQ(solver.getStatus(), SQPStatus::kQPSolveFailed);
   EXPECT_EQ(backend->solves, solves);
+}
+
+TEST_F(SQPTermination, WarmStartNeedsTheConvexProblem)  // NOLINT
+{
+  for (auto& backend : std::vector<trajopt_sqp::QPSolver::Ptr>{ std::make_shared<trajopt_sqp::OSQPEigenSolver>(),
+                                                                std::make_shared<trajopt_sqp::PIQPSolver>() })
+  {
+    auto qp = makeProblem();
+    ASSERT_EQ(qp->getNumNLPVars(), 2);
+    ASSERT_EQ(qp->getNumQPVars(), 0);
+    ASSERT_TRUE(backend->init(2, 2));
+    EXPECT_FALSE(backend->setWarmStart(*qp));
+    qp->convexify();
+    ASSERT_TRUE(backend->clear());
+    ASSERT_TRUE(backend->init(qp->getNumQPVars(), qp->getNumQPConstraints()));
+    EXPECT_TRUE(backend->setWarmStart(*qp));
+  }
 }

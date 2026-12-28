@@ -305,20 +305,22 @@ bool OSQPEigenSolver::updateLinearConstraintsMatrix(const trajopt_ifopt::Jacobia
 
 bool OSQPEigenSolver::setWarmStart(const QPProblem& qp_problem)
 {
+  if (!detail::matchesWarmStart(*this, qp_problem))
+    return false;
   if (solver_->settings()->getSettings()->warm_starting != 1)
     return true;
 
   // Initialize primal variables with NLP variables followed by slack variables
   const Eigen::Index num_nlp_vars = qp_problem.getNumNLPVars();
   const Eigen::Index num_slacks = num_vars_ - num_nlp_vars;
-  x0_.setZero(num_vars_);
-
   // Extract NLP variable values from the problem
   const Eigen::VectorXd nlp_vars = qp_problem.getVariableValues();
-  assert(nlp_vars.size() == num_nlp_vars);
+  if (nlp_vars.size() != num_nlp_vars || !nlp_vars.allFinite())
+    return false;
 
-  // Set the primal NLP variables
-  x0_.head(num_nlp_vars) = nlp_vars;
+  // Commit only a fully formed seed, preserving the previous one on failure.
+  Eigen::VectorXd seed = Eigen::VectorXd::Zero(num_vars_);
+  seed.head(num_nlp_vars) = nlp_vars;
 
   // If there are slack variables, compute them from constraint violations
   if (num_slacks > 0)
@@ -327,7 +329,12 @@ bool OSQPEigenSolver::setWarmStart(const QPProblem& qp_problem)
     const auto& matrix = qp_problem.getConstraintMatrix();
     const auto& lower = qp_problem.getBoundsLower();
     const auto& upper = qp_problem.getBoundsUpper();
-    const Eigen::VectorXd values = matrix * x0_;
+    if (matrix.cols() != num_vars_ || matrix.rows() != num_cnts_ || lower.size() != num_cnts_ ||
+        upper.size() != num_cnts_)
+      return false;
+    const Eigen::VectorXd values = matrix * seed;
+    if (!values.allFinite())
+      return false;
 
     for (Eigen::Index row = 0; row < matrix.outerSize(); ++row)
     {
@@ -338,11 +345,14 @@ bool OSQPEigenSolver::setWarmStart(const QPProblem& qp_problem)
 
         // A shared slack must satisfy every plane, including those after the variable bounds.
         const double bound = it.value() > 0.0 ? lower[row] : upper[row];
-        x0_[it.col()] = std::max(x0_[it.col()], (bound - values[row]) / it.value());
+        seed[it.col()] = std::max(seed[it.col()], (bound - values[row]) / it.value());
       }
     }
   }
 
+  if (!seed.allFinite())
+    return false;
+  x0_.swap(seed);
   // Initialize dual variables to zero
   y0_.setZero(num_cnts_);
 
