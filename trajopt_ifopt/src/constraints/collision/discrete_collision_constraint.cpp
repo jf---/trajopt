@@ -34,7 +34,6 @@ TRAJOPT_IGNORE_WARNINGS_POP
 
 #include <trajopt_ifopt/constraints/collision/discrete_collision_constraint.h>
 #include <trajopt_ifopt/constraints/collision/discrete_collision_evaluators.h>
-#include <trajopt_ifopt/constraints/collision/weighted_average_methods.h>
 #include <trajopt_ifopt/variable_sets/nodes_variables.h>
 #include <trajopt_ifopt/variable_sets/node.h>
 #include <trajopt_ifopt/variable_sets/var.h>
@@ -136,12 +135,16 @@ Jacobian DiscreteCollisionConstraint::getJacobian() const
   const std::size_t cnt = std::min(bounds_.size(), collision_data_->gradient_results_sets.size());
   for (std::size_t i = 0; i < cnt; ++i)
   {
-    const trajopt_common::GradientResultsSet& r = collision_data_->gradient_results_sets[i];
-    Eigen::VectorXd grad_vec = getWeightedAvgGradientT0(r, r.getMaxErrorWithBufferT0(), position_var_->size());
-
-    // Collision is 1 x n_dof
-    for (int j = 0; j < n_dof_; j++)
-      jac.coeffRef(static_cast<int>(i), position_var_->getIndex() + j) = -1.0 * grad_vec[j];
+    const auto* contact = collision_data_->gradient_results_sets[i].getMaxErrorResult(false, true);
+    if (contact == nullptr)
+      continue;
+    for (const auto& g : contact->gradients)
+    {
+      if (!g.has_gradient)
+        continue;
+      for (int j = 0; j < n_dof_; ++j)
+        jac.coeffRef(static_cast<int>(i), position_var_->getIndex() + j) -= g.scale * g.gradient[j];
+    }
   }
 
   return jac;

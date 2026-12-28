@@ -26,6 +26,8 @@
 #include <trajopt_common/collision_utils.h>
 
 TRAJOPT_IGNORE_WARNINGS_PUSH
+#include <cmath>
+#include <stdexcept>
 #include <tesseract/collision/discrete_contact_manager.h>
 #include <tesseract/collision/continuous_contact_manager.h>
 #include <tesseract/kinematics/joint_group.h>
@@ -34,6 +36,24 @@ TRAJOPT_IGNORE_WARNINGS_POP
 
 namespace trajopt_ifopt
 {
+namespace
+{
+void checkSegment(const tesseract::kinematics::JointGroup& manip,
+                  const Eigen::Ref<const Eigen::VectorXd>& start,
+                  const Eigen::Ref<const Eigen::VectorXd>& end)
+{
+  if (start.size() != manip.numJoints() || end.size() != manip.numJoints() || !start.allFinite() || !end.allFinite())
+    throw std::invalid_argument("Collision segment requires one finite value per group joint at each endpoint");
+}
+
+void checkSubdivisionLength(const tesseract::collision::CollisionCheckConfig& config)
+{
+  if (config.type != tesseract::collision::CollisionEvaluatorType::CONTINUOUS &&
+      (!std::isfinite(config.longest_valid_segment_length) || config.longest_valid_segment_length <= 0))
+    throw std::invalid_argument("Collision subdivision length must be finite and positive");
+}
+}  // namespace
+
 thread_local tesseract::common::LinkIdTransformMap ContinuousCollisionEvaluator::transforms_cache0;  // NOLINT
 thread_local tesseract::common::LinkIdTransformMap ContinuousCollisionEvaluator::transforms_cache1;  // NOLINT
 
@@ -53,8 +73,7 @@ LVSContinuousCollisionEvaluator::LVSContinuousCollisionEvaluator(
     throw std::runtime_error("LVSContinuousCollisionEvaluator, should be configured with CONTINUOUS or LVS_CONTINUOUS");
   }
 
-  single_timestep_ = (collision_check_config_.type == tesseract::collision::CollisionEvaluatorType::CONTINUOUS);
-
+  checkSubdivisionLength(collision_check_config_);
   for (const auto& id : manip_->getActiveLinkIds())
     manip_active_link_ids_.insert(id);
 
@@ -106,7 +125,8 @@ void LVSContinuousCollisionEvaluator::calcCollisionData(trajopt_common::Collisio
 {
   collision_data.contact_results_map.clear();
   collision_data.gradient_results_sets.clear();
-  calcCollisionsHelper(collision_data.contact_results_map, dof_vals0, dof_vals1, vars0_fixed, vars1_fixed);
+  const long cast_count = getCastCount(dof_vals0, dof_vals1);
+  calcCollisionsHelper(collision_data.contact_results_map, dof_vals0, dof_vals1, vars0_fixed, vars1_fixed, cast_count);
 
   // If max allowed is not set gradient data is computed
   if (max_allowed <= 0)
@@ -125,7 +145,8 @@ void LVSContinuousCollisionEvaluator::calcCollisionData(trajopt_common::Collisio
         coeff,
         /*is_continuous=*/true,
         [&](trajopt_common::GradientResults& grad, const tesseract::collision::ContactResult& dist_result) {
-          trajopt_common::getGradient(grad, dof_vals0, dof_vals1, dist_result, margin, margin_buffer_, *manip_);
+          trajopt_common::getGradient(
+              grad, dof_vals0, dof_vals1, dist_result, margin, margin_buffer_, *manip_, cast_count);
         });
   }
 
@@ -149,12 +170,9 @@ void LVSContinuousCollisionEvaluator::calcCollisionsHelper(tesseract::collision:
                                                            const Eigen::Ref<const Eigen::VectorXd>& dof_vals0,
                                                            const Eigen::Ref<const Eigen::VectorXd>& dof_vals1,
                                                            bool vars0_fixed,
-                                                           bool vars1_fixed)
+                                                           bool vars1_fixed,
+                                                           long cast_count)
 {
-  // Under LVS_CONTINUOUS a segment longer than the longest valid segment length is split into casts of at most that
-  // length. CONTINUOUS casts the segment once.
-  const double dist = (dof_vals1 - dof_vals0).norm();
-
   tesseract::collision::ContinuousContactManager& contact_manager = contact_managers_->get();
 
   transforms_cache0.clear();
@@ -183,10 +201,12 @@ void LVSContinuousCollisionEvaluator::calcCollisionsHelper(tesseract::collision:
     trajopt_common::removeInvalidContactResults(pair.second, margin, margin_buffer_, vars0_fixed, vars1_fixed);
   };
 
-  if (!single_timestep_ && dist > collision_check_config_.longest_valid_segment_length)
+  // Under LVS_CONTINUOUS a segment longer than the longest valid segment length is split into casts of at most that
+  // length; CONTINUOUS casts the segment once. The count comes from getCastCount, which the gradients also use.
+  if (cast_count > 1)
   {
-    // Calculate the number state to interpolate
-    const long cnt = static_cast<long>(std::ceil(dist / collision_check_config_.longest_valid_segment_length)) + 1;
+    // n casts need n + 1 states
+    const long cnt = cast_count + 1;
 
     // Create interpolated trajectory between two states that satisfies the longest valid segment length.
     tesseract::common::TrajArray subtraj(cnt, dof_vals0.size());
@@ -196,11 +216,9 @@ void LVSContinuousCollisionEvaluator::calcCollisionsHelper(tesseract::collision:
     /** @note thread_local did not make a difference here */
     tesseract::collision::ContactResultMap contacts;
 
-    // Perform collision checking for sub trajectory and store results in contacts_vector
-    // n sub-states give n - 1 casts, so the cast marking the segment end is one below the count.
-    // The count keeps the time normalisation: cast i spans [i * dt, (i + 1) * dt].
-    const int cast_count{ static_cast<int>(subtraj.rows()) - 1 };
-    const int last_cast_idx{ cast_count - 1 };
+    // Perform collision checking for sub trajectory and store results in contacts_vector.
+    // The cast marking the segment end is one below the count; cast i spans [i * dt, (i + 1) * dt].
+    const long last_cast_idx{ cast_count - 1 };
     const double dt = 1.0 / double(cast_count);
     for (int i = 0; i < subtraj.rows() - 1; ++i)
     {
@@ -228,6 +246,13 @@ void LVSContinuousCollisionEvaluator::calcCollisionsHelper(tesseract::collision:
 
     dist_results.filter(filter);
   }
+}
+
+long LVSContinuousCollisionEvaluator::getCastCount(const Eigen::Ref<const Eigen::VectorXd>& dof_vals0,
+                                                   const Eigen::Ref<const Eigen::VectorXd>& dof_vals1) const
+{
+  checkSegment(*manip_, dof_vals0, dof_vals1);
+  return trajopt_common::castCount(collision_check_config_, (dof_vals1 - dof_vals0).norm());
 }
 
 double LVSContinuousCollisionEvaluator::getCollisionMarginBuffer() const { return margin_buffer_; }
@@ -259,6 +284,7 @@ LVSDiscreteCollisionEvaluator::LVSDiscreteCollisionEvaluator(
   if (collision_check_config_.type != tesseract::collision::CollisionEvaluatorType::LVS_DISCRETE)
     throw std::runtime_error("LVSDiscreteCollisionEvaluator, should be configured with LVS_DISCRETE");
 
+  checkSubdivisionLength(collision_check_config_);
   for (const auto& id : manip_->getActiveLinkIds())
     manip_active_link_ids_.insert(id);
 
@@ -310,6 +336,7 @@ void LVSDiscreteCollisionEvaluator::calcCollisionData(trajopt_common::CollisionC
 {
   collision_data.contact_results_map.clear();
   collision_data.gradient_results_sets.clear();
+  const long cast_count = getCastCount(dof_vals0, dof_vals1);
   calcCollisionsHelper(collision_data.contact_results_map, dof_vals0, dof_vals1, vars0_fixed, vars1_fixed);
 
   // If max allowed is not set gradient data is computed
@@ -329,7 +356,8 @@ void LVSDiscreteCollisionEvaluator::calcCollisionData(trajopt_common::CollisionC
         coeff,
         /*is_continuous=*/true,
         [&](trajopt_common::GradientResults& grad, const tesseract::collision::ContactResult& dist_result) {
-          trajopt_common::getGradient(grad, dof_vals0, dof_vals1, dist_result, margin, margin_buffer_, *manip_);
+          trajopt_common::getGradient(
+              grad, dof_vals0, dof_vals1, dist_result, margin, margin_buffer_, *manip_, cast_count);
         });
   }
 
@@ -388,12 +416,7 @@ void LVSDiscreteCollisionEvaluator::calcCollisionsHelper(tesseract::collision::C
   // the collision checking is broken up into multiple casted collision checks such that each check is less then
   // the longest valid segment length.
   const double dist = (dof_vals1 - dof_vals0).norm();
-  long cnt = 2;
-  if (dist > collision_check_config_.longest_valid_segment_length)
-  {
-    // Calculate the number state to interpolate
-    cnt = static_cast<long>(std::ceil(dist / collision_check_config_.longest_valid_segment_length)) + 1;
-  }
+  const long cnt = trajopt_common::subdivisionCount(dist, collision_check_config_.longest_valid_segment_length) + 1;
 
   // Create interpolated trajectory between two states that satisfies the longest valid segment length.
   tesseract::common::TrajArray subtraj(cnt, dof_vals0.size());
@@ -421,6 +444,13 @@ void LVSDiscreteCollisionEvaluator::calcCollisionsHelper(tesseract::collision::C
     }
     contacts.clear();
   }
+}
+
+long LVSDiscreteCollisionEvaluator::getCastCount(const Eigen::Ref<const Eigen::VectorXd>& dof_vals0,
+                                                 const Eigen::Ref<const Eigen::VectorXd>& dof_vals1) const
+{
+  checkSegment(*manip_, dof_vals0, dof_vals1);
+  return 0;
 }
 
 double LVSDiscreteCollisionEvaluator::getCollisionMarginBuffer() const { return margin_buffer_; }

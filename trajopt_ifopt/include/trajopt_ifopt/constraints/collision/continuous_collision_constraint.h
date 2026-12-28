@@ -32,13 +32,14 @@ TRAJOPT_IGNORE_WARNINGS_PUSH
 TRAJOPT_IGNORE_WARNINGS_POP
 
 #include <trajopt_ifopt/core/constraint_set.h>
+#include <trajopt_ifopt/variable_sets/var.h>
+#include <stdexcept>
 #include <trajopt_common/fwd.h>
 #include <trajopt_common/collision_types.h>
 #include <trajopt_common/cache.h>
 
 namespace trajopt_ifopt
 {
-class Var;
 class ContinuousCollisionEvaluator;
 
 class ContinuousCollisionConstraint : public ConstraintSet
@@ -102,6 +103,49 @@ public:
    * @return The collision evaluator
    */
   std::shared_ptr<ContinuousCollisionEvaluator> getCollisionEvaluator() const;
+
+  /**
+   * @brief Visit the supporting planes of each maximum with a common row index.
+   *
+   * The public Jacobian uses a single maximizing contact. A QP solver can
+   * constrain all other samples, including tied maxima, with the same slack.
+   */
+  template <typename Visitor>
+  void visitContactPlanes(bool winners, Visitor&& visit) const
+  {
+    if (collision_data_ == nullptr)
+      throw std::runtime_error(getName() + ": collision data not computed, call update() first");
+
+    using Type = tesseract::collision::ContinuousCollisionType;
+    const auto& groups = collision_data_->gradient_results_sets;
+    Eigen::SparseVector<double> normal(variables_->getRows());
+    for (std::size_t i = 0; i < bounds_.size() && i < groups.size(); ++i)
+    {
+      const auto* maximum = groups[i].getMaxErrorResult(vars0_fixed_, vars1_fixed_);
+      if (maximum == nullptr)
+        continue;
+      const auto emit = [&](const trajopt_common::GradientResults& contact) {
+        normal.setZero();
+        auto add = [&](const auto& links, Eigen::Index offset, Type excluded) {
+          for (const auto& g : links)
+            if (g.has_gradient && g.cc_type != excluded)
+              for (Eigen::Index j = 0; j < n_dof_; ++j)
+                normal.coeffRef(offset + j) -= g.scale * g.gradient[j];
+        };
+        if (!vars0_fixed_)
+          add(contact.gradients, position_vars_[0]->getIndex(), Type::CCType_Time1);
+        if (!vars1_fixed_)
+          add(contact.cc_gradients, position_vars_[1]->getIndex(), Type::CCType_Time0);
+        visit(static_cast<Eigen::Index>(i), contact.error, normal);
+      };
+      if (winners)
+        emit(*maximum);
+      else
+        for (const auto& contact : groups[i].results)
+          if (&contact != maximum && contact.contributes(vars0_fixed_, vars1_fixed_))
+            emit(contact);
+    }
+  }
 
 private:
   /** @brief The number of joints in a single JointPosition */

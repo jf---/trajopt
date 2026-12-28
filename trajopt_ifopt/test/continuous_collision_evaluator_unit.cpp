@@ -2,15 +2,23 @@
 TRAJOPT_IGNORE_WARNINGS_PUSH
 #include <gtest/gtest.h>
 #include <Eigen/Core>
+#include <cmath>
 #include <filesystem>
+#include <memory>
 #include <string>
+#include <utility>
 TRAJOPT_IGNORE_WARNINGS_POP
 
 #include <tesseract/common/resource_locator.h>
 #include <tesseract/common/utils.h>
 #include <tesseract/collision/types.h>
 #include <tesseract/environment/environment.h>
+#include <tesseract/geometry/impl/convex_mesh.h>
 #include <tesseract/kinematics/joint_group.h>
+#include <tesseract/scene_graph/graph.h>
+#include <tesseract/scene_graph/joint.h>
+#include <tesseract/scene_graph/link.h>
+#include <tesseract/srdf/srdf_model.h>
 
 #include <trajopt_common/collision_types.h>
 #include <tesseract/common/logging.h>
@@ -82,6 +90,87 @@ CcTypeCounts checkCcTypeInvariants(const ContactResultMap& contacts)
   }
   return counts;
 }
+
+void checkRotatingWitness(int casts, double offset)
+{
+  namespace sg = tesseract::scene_graph;
+  using tesseract::common::JointId;
+  using tesseract::common::LinkId;
+  using tesseract::common::VectorVector3d;
+  const auto tetra = [](VectorVector3d points) {
+    auto faces = std::make_shared<Eigen::VectorXi>(16);
+    *faces << 3, 0, 2, 1, 3, 0, 1, 3, 3, 0, 3, 2, 3, 1, 2, 3;
+    auto shape = std::make_shared<sg::Collision>();
+    shape->geometry = std::make_shared<tesseract::geometry::ConvexMesh>(
+        std::make_shared<VectorVector3d>(std::move(points)), faces);
+    return shape;
+  };
+
+  sg::Link obstacle{ LinkId("obstacle") }, hub{ LinkId("hub") }, rotor{ LinkId("rotor") };
+  obstacle.collision.push_back(tetra({ { 1.125, -0.25, 0 }, { 1.5, -0.375, -0.125 },
+                                       { 1.375, 0, -0.125 }, { 1.75, -0.25, 0.25 } }));
+  VectorVector3d vertices{ { 1, 0, 0 }, { 0.25, 0.125, -0.125 }, { 0.25, -0.25, -0.125 }, { 0, 0, 0.25 } };
+  for (auto& v : vertices)
+    v.x() -= offset;  // Move the link frame without moving the solid.
+  rotor.collision.push_back(tetra(std::move(vertices)));
+  sg::Joint spin{ JointId("spin") }, mount{ JointId("mount") };
+  spin.type = sg::JointType::REVOLUTE;
+  spin.axis = Eigen::Vector3d::UnitZ();
+  spin.limits = std::make_shared<sg::JointLimits>(-2, 2, 1, 1, 1, 1);
+  spin.parent_link_id = obstacle.getId();
+  spin.child_link_id = hub.getId();
+  mount.type = sg::JointType::FIXED;
+  mount.parent_link_id = hub.getId();
+  mount.child_link_id = rotor.getId();
+  mount.parent_to_joint_origin_transform.translation().x() = offset;
+  sg::SceneGraph graph("probe");
+  ASSERT_TRUE(graph.addLink(obstacle));
+  ASSERT_TRUE(graph.addLink(hub, spin));
+  ASSERT_TRUE(graph.addLink(rotor, mount));
+  auto srdf = std::make_shared<tesseract::srdf::SRDFModel>();
+  srdf->initString(graph, R"(<robot name="probe">
+    <contact_managers_plugin_config filename="package://trajopt_common/data/contact_manager_plugins.yaml"/>
+    </robot>)", tesseract::common::GeneralResourceLocator{});
+  auto env = std::make_shared<Environment>();
+  ASSERT_TRUE(env->init(graph, srdf));
+  ASSERT_TRUE(env->setActiveContinuousContactManager("BulletCastBVHManager"));
+  const auto group = env->getJointGroup("arm", { spin.getId() });
+  constexpr double margin = 0.30;
+  trajopt_common::TrajOptCollisionConfig cfg(margin, 1, {}, CollisionEvaluatorType::LVS_CONTINUOUS, 1.25);
+  LVSContinuousCollisionEvaluator evaluator(group, env, cfg);
+  const Eigen::VectorXd q = Eigen::VectorXd::Constant(1, casts * std::asin(0.5));
+  trajopt_common::CollisionCacheData data;
+  evaluator.calcCollisionData(data, -q, q, false, false, 1);
+  ASSERT_EQ(data.contact_results_map.count(), 1);
+  const auto& hit = data.contact_results_map.begin()->second.front();
+  const std::size_t i = hit.link_ids[0] == rotor.getId() ? 0 : 1;
+  ASSERT_EQ(hit.link_ids[i], rotor.getId());
+  ASSERT_EQ(hit.cc_type[i], ContinuousCollisionType::CCType_Between);
+  const auto equal = [](double x, double y) { return tesseract::common::almostEqualRelativeAndAbs(x, y); };
+  ASSERT_PRED2(equal, hit.cc_time[i], 0.5 - 0.25 / casts);
+  ASSERT_PRED2(equal, hit.distance, 1.125 - std::sqrt(3.0) / 2);
+  ASSERT_PRED2(equal, hit.nearest_points[i].y(), -0.25);
+  ASSERT_PRED2(equal, hit.nearest_points_local[i].x(), 1 - offset);
+
+  // The moving tip at (1,0,0) sweeps a chord. The obstacle tip projects 1/4 along it.
+  // d = 1.125 cos(m) - 0.25 sin(m) - cos(h), m=(q0+q1)/2, h=(q1-q0)/(2*casts).
+  ASSERT_EQ(data.gradient_results_sets.size(), 1U);
+  const auto& row = data.gradient_results_sets.front();
+  ASSERT_EQ(row.results.size(), 1U);
+  ASSERT_PRED2(equal, row.getMaxError(), margin - hit.distance);
+  const auto& g0 = row.results.front().gradients[i];
+  const auto& g1 = row.results.front().cc_gradients[i];
+  ASSERT_TRUE(g0.has_gradient && g1.has_gradient);
+  ASSERT_EQ(g0.gradient.size(), 1);
+  ASSERT_EQ(g1.gradient.size(), 1);
+  EXPECT_PRED2(equal, g0.scale * g0.gradient[0], -0.125 - 0.25 / casts);
+  EXPECT_PRED2(equal, g1.scale * g1.gradient[0], -0.125 + 0.25 / casts);
+}
+
+TEST(RotatingWitness, SingleCastControl) { checkRotatingWitness(1, 0); }
+TEST(RotatingWitness, SingleCastShiftedFrame) { checkRotatingWitness(1, 0.5); }
+TEST(RotatingWitness, InteriorCast) { checkRotatingWitness(3, 0); }
+TEST(RotatingWitness, InteriorCastShiftedFrame) { checkRotatingWitness(3, 0.5); }
 }  // namespace
 
 class ContinuousCollisionEvaluatorTest : public testing::Test

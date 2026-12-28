@@ -34,10 +34,11 @@ TRAJOPT_IGNORE_WARNINGS_POP
 
 #include <trajopt_ifopt/constraints/collision/continuous_collision_constraint.h>
 #include <trajopt_ifopt/constraints/collision/continuous_collision_evaluators.h>
-#include <trajopt_ifopt/constraints/collision/weighted_average_methods.h>
 #include <trajopt_ifopt/variable_sets/nodes_variables.h>
 #include <trajopt_ifopt/variable_sets/node.h>
 #include <trajopt_ifopt/variable_sets/var.h>
+
+#include "continuous_collision_rows.h"
 
 namespace trajopt_ifopt
 {
@@ -56,8 +57,10 @@ ContinuousCollisionConstraint::ContinuousCollisionConstraint(
   , collision_evaluator_(std::move(collision_evaluator))
   , fixed_sparsity_(fixed_sparsity)
 {
-  if (position_vars_[0] == nullptr && position_vars_[1] == nullptr)
-    throw std::runtime_error("ContinuousCollisionConstraint: position_vars contains a nullptr!");
+  if (!collision_evaluator_)
+    throw std::invalid_argument("Continuous collision requires an evaluator");
+  if (!position_vars_[0] || !position_vars_[1])
+    throw std::invalid_argument("Continuous collision requires both endpoint variables");
 
   // All vars must have same size
   n_dof_ = position_vars_.front()->size();
@@ -110,42 +113,11 @@ Eigen::VectorXd ContinuousCollisionConstraint::getValues() const
 {
   if (collision_data_ == nullptr)
     throw std::runtime_error(getName() + ": collision data not computed, call update() first");
-
-  const double margin_buffer = collision_evaluator_->getCollisionMarginBuffer();
-  Eigen::VectorXd values = Eigen::VectorXd::Constant(rows_, -margin_buffer);
-
-  if (collision_data_->gradient_results_sets.empty())
-    return values;
-
-  const auto cnt = std::min<std::size_t>(bounds_.size(), collision_data_->gradient_results_sets.size());
-  if (!vars0_fixed_ && !vars1_fixed_)
-  {
-    for (std::size_t i = 0; i < cnt; ++i)
-    {
-      const trajopt_common::GradientResultsSet& r = collision_data_->gradient_results_sets[i];
-      values(static_cast<Eigen::Index>(i)) = r.getMaxError();
-    }
-  }
-  else if (!vars0_fixed_)
-  {
-    for (std::size_t i = 0; i < cnt; ++i)
-    {
-      const trajopt_common::GradientResultsSet& r = collision_data_->gradient_results_sets[i];
-      if (r.max_error[0].has_error[0] || r.max_error[1].has_error[0])
-        values(static_cast<Eigen::Index>(i)) = r.getMaxErrorT0();
-    }
-  }
-  else
-  {
-    for (std::size_t i = 0; i < cnt; ++i)
-    {
-      const trajopt_common::GradientResultsSet& r = collision_data_->gradient_results_sets[i];
-      if (r.max_error[0].has_error[1] || r.max_error[1].has_error[1])
-        values(static_cast<Eigen::Index>(i)) = r.getMaxErrorT1();
-    }
-  }
-
-  return values;
+  return detail::collisionValues(collision_data_->gradient_results_sets,
+                                 bounds_.size(),
+                                 vars0_fixed_,
+                                 vars1_fixed_,
+                                 collision_evaluator_->getCollisionMarginBuffer());
 }
 
 Eigen::VectorXd ContinuousCollisionConstraint::getCoefficients() const { return coeffs_; }
@@ -198,47 +170,10 @@ Jacobian ContinuousCollisionConstraint::getJacobian() const
   if (collision_data_->gradient_results_sets.empty())
     return jac;
 
-  /** @todo Should use triplet list and setFromTriplets */
-  const std::size_t cnt = std::min(collision_data_->gradient_results_sets.size(), bounds_.size());
-  if (!vars0_fixed_)
-  {
-    for (std::size_t i = 0; i < cnt; ++i)
-    {
-      const trajopt_common::GradientResultsSet& r = collision_data_->gradient_results_sets[i];
-      if (r.max_error[0].has_error[0] || r.max_error[1].has_error[0])
-      {
-        double max_error_with_buffer = r.getMaxErrorWithBufferT0();
-        if (!vars1_fixed_)
-          max_error_with_buffer = r.getMaxErrorWithBuffer();
-
-        Eigen::VectorXd grad_vec = getWeightedAvgGradientT0(r, max_error_with_buffer, position_vars_[0]->size());
-
-        // Collision is 1 x n_dof
-        for (int j = 0; j < n_dof_; j++)
-          jac.coeffRef(static_cast<int>(i), position_vars_[0]->getIndex() + j) = -1.0 * grad_vec[j];
-      }
-    }
-  }
-
-  if (!vars1_fixed_)
-  {
-    for (std::size_t i = 0; i < cnt; ++i)
-    {
-      const trajopt_common::GradientResultsSet& r = collision_data_->gradient_results_sets[i];
-      if (r.max_error[0].has_error[1] || r.max_error[1].has_error[1])
-      {
-        double max_error_with_buffer = r.getMaxErrorWithBufferT1();
-        if (!vars0_fixed_)
-          max_error_with_buffer = r.getMaxErrorWithBuffer();
-
-        Eigen::VectorXd grad_vec = getWeightedAvgGradientT1(r, max_error_with_buffer, position_vars_[1]->size());
-
-        // Collision is 1 x n_dof
-        for (int j = 0; j < n_dof_; j++)
-          jac.coeffRef(static_cast<int>(i), position_vars_[1]->getIndex() + j) = -1.0 * grad_vec[j];
-      }
-    }
-  }
+  visitContactPlanes(true, [&](Eigen::Index row, double, const Eigen::SparseVector<double>& normal) {
+    for (Eigen::SparseVector<double>::InnerIterator it(normal); it; ++it)
+      jac.coeffRef(row, it.index()) = it.value();
+  });
   return jac;
 }
 
@@ -265,8 +200,10 @@ ContinuousCollisionConstraintD::ContinuousCollisionConstraintD(
   , vars1_fixed_(vars1_fixed)
   , collision_evaluator_(std::move(collision_evaluator))
 {
-  if (position_vars_[0] == nullptr && position_vars_[1] == nullptr)
-    throw std::runtime_error("ContinuousCollisionConstraint: position_vars contains a nullptr!");
+  if (!collision_evaluator_)
+    throw std::invalid_argument("Continuous collision requires an evaluator");
+  if (!position_vars_[0] || !position_vars_[1])
+    throw std::invalid_argument("Continuous collision requires both endpoint variables");
 
   // All vars must have same size
   n_dof_ = position_vars_.front()->size();
@@ -350,6 +287,8 @@ Jacobian ContinuousCollisionConstraintD::getJacobian() const
 
   auto jp0 = position_vars_[0]->value();
   auto jp1 = position_vars_[1]->value();
+  // The count the check behind collision_data_ used, so each contact is placed in the cast it came from
+  const long cast_count = collision_evaluator_->getCastCount(jp0, jp1);
 
   // Iterate in the same deterministic key order established by update().
   trajopt_common::GradientResults result;
@@ -360,7 +299,8 @@ Jacobian ContinuousCollisionConstraintD::getJacobian() const
     for (const auto& contact_results : results)
     {
       result.clear();
-      trajopt_common::getGradient(result, jp0, jp1, contact_results, 0, 0, collision_evaluator_->getJointGroup());
+      trajopt_common::getGradient(
+          result, jp0, jp1, contact_results, 0, 0, collision_evaluator_->getJointGroup(), cast_count);
       jac.startVec(i);
       assert(result.gradients[0].has_gradient || result.gradients[1].has_gradient ||
              result.cc_gradients[0].has_gradient || result.cc_gradients[1].has_gradient);

@@ -227,6 +227,17 @@ struct GradientResults
   /** @brief The error (margin + margin_buffer - dist_result.distance) */
   double error_with_buffer{ 0 };
 
+  /** Whether this contact contributes to the error at a free endpoint. */
+  bool contributes(bool fixed0, bool fixed1) const
+  {
+    using Type = tesseract::collision::ContinuousCollisionType;
+    for (const auto& g : gradients)
+      if (g.has_gradient && ((!fixed0 && g.cc_type != Type::CCType_Time1) ||
+                             (!fixed1 && g.cc_type != Type::CCType_Time0)))
+        return true;
+    return false;
+  }
+
   // Reset to default settings
   void clear();
 };
@@ -313,6 +324,16 @@ struct GradientResultsSet
    * @param gradient_result The gradient results to add
    */
   void add(GradientResults gradient_result);
+
+  /** First contact attaining the unbuffered maximum over the free endpoints, as in add(). */
+  const GradientResults* getMaxErrorResult(bool fixed0, bool fixed1) const
+  {
+    const GradientResults* best = nullptr;
+    for (const auto& result : results)
+      if ((best == nullptr || result.error > best->error) && result.contributes(fixed0, fixed1))
+        best = &result;
+    return best;
+  }
 
   /** @brief Get the max error including T0 and T1 */
   double getMaxError() const;
