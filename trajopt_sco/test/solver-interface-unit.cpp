@@ -1,6 +1,7 @@
 #include <trajopt_common/macros.h>
 TRAJOPT_IGNORE_WARNINGS_PUSH
 #include <gtest/gtest.h>
+#include <future>
 #include <iostream>
 #include <sstream>
 #include <string>
@@ -52,6 +53,41 @@ TEST(SolverInterface, ModelTypeNames)  // NOLINT
   EXPECT_ANY_THROW(ModelType("BPMPD"));  // NOLINT
   std::stringstream ss;
   EXPECT_ANY_THROW(ss << ModelType(static_cast<int>(ModelType::MODEL_NAMES_.size())));  // NOLINT
+}
+
+TEST_P(SolverInterface, ConcurrentBoundedVariables)  // NOLINT
+{
+  // Parallel hinge creation inserts a variable and sets its bounds while
+  // other workers can still grow the model's bound arrays. Run under TSan.
+  const auto model = createModel(GetParam());
+  const auto add = [&](double sign) {
+    VarVector vars;
+    // Grow through several vector reallocations even in a small model.
+    constexpr int per_worker = 32;
+    for (int i = 0; i < per_worker; ++i)
+    {
+      const auto name = std::string(sign > 0 ? "p" : "n") + std::to_string(i);
+      vars.push_back(model->addVar(name, sign > 0 ? 1 : -2, sign > 0 ? 2 : -1));
+    }
+    return vars;
+  };
+
+  auto pending = std::async(std::launch::async, add, 1.0);
+  const auto negative = add(-1.0);
+  const auto positive = pending.get();
+  model->update();
+  QuadExpr objective;
+  for (const auto& var : model->getVars())
+    exprInc(objective, exprSquare(var));
+  model->setObjective(objective);
+  ASSERT_EQ(model->optimize(), CVX_SOLVED);
+
+  // The unbounded minimum is zero. Each coordinate must be nearer
+  // its required bound than zero, regardless of insertion order.
+  for (const auto& var : positive)
+    EXPECT_GT(model->getVarValue(var), 0.5);
+  for (const auto& var : negative)
+    EXPECT_LT(model->getVarValue(var), -0.5);
 }
 
 TEST_P(SolverInterface, setup_problem)  // NOLINT
