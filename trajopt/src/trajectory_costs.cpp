@@ -13,6 +13,17 @@ TRAJOPT_IGNORE_WARNINGS_POP
 
 namespace
 {
+// Costs square errors. Constraints report signed affine rows in model order.
+// Constraint::violations takes the absolute or positive part exactly once.
+sco::DblVec jointResiduals(const sco::AffExprVector& rows, const sco::DblVec& x)
+{
+  sco::DblVec result;
+  result.reserve(rows.size());
+  for (const auto& row : rows)
+    result.push_back(row.value(x));
+  return result;
+}
+
 /** @brief Returns the difference between each row of a matrixXd and the row before */
 Eigen::MatrixXd diffAxis0(const Eigen::MatrixXd& in)
 {
@@ -162,16 +173,7 @@ JointPosEqConstraint::JointPosEqConstraint(VarArray vars,
   }
 }
 
-DblVec JointPosEqConstraint::value(const DblVec& xvec)
-{
-  // Convert vector from optimization to trajectory
-  Eigen::MatrixXd traj = getTraj(xvec, vars_);
-  // Takes diff b/n the subsequent rows and subtract each row by the targets_ vector
-  Eigen::MatrixXd diff =
-      (traj.block(first_step_, 0, last_step_ - first_step_ + 1, traj.cols())).rowwise() - targets_.transpose();
-  // Squares it, multiplies it by a diagonal matrix of coefficients, and converts to vector
-  return trajopt_common::toDblVec((diff.array().square()).matrix() * coeffs_.asDiagonal());
-}
+DblVec JointPosEqConstraint::value(const DblVec& xvec) { return jointResiduals(expr_vec_, xvec); }
 sco::ConvexConstraints::Ptr JointPosEqConstraint::convex(const DblVec& /*x*/, sco::Model* model)
 {
   auto out = std::make_shared<sco::ConvexConstraints>(model);
@@ -224,22 +226,7 @@ JointPosIneqConstraint::JointPosIneqConstraint(VarArray vars,
   }
 }
 
-DblVec JointPosIneqConstraint::value(const DblVec& xvec)
-{
-  // Convert vector from optimization to trajectory
-  Eigen::MatrixXd traj = getTraj(xvec, vars_);
-  // Get the correct rows
-  Eigen::MatrixXd pos = traj.block(first_step_, 0, last_step_ - first_step_ + 1, traj.cols());
-  // Subtract targets to center about 0 and then subtract from tolerance
-  Eigen::MatrixXd diff0 = (pos.rowwise() - targets_.transpose());
-  const Eigen::MatrixXd diff1 = (diff0.rowwise() - upper_tols_.transpose()) * coeffs_.asDiagonal();
-  const Eigen::MatrixXd diff2 = ((diff0 * -1).rowwise() + lower_tols_.transpose()) * coeffs_.asDiagonal();
-  // Applies hinge, multiplies it by a diagonal matrix of coefficients, sums each corresponding value, and converts to
-  // vector
-  Eigen::MatrixXd out(diff1.rows(), diff1.cols() + diff2.cols());
-  out << diff1, diff2;
-  return trajopt_common::toDblVec(out);
-}
+DblVec JointPosIneqConstraint::value(const DblVec& xvec) { return jointResiduals(expr_vec_, xvec); }
 
 sco::ConvexConstraints::Ptr JointPosIneqConstraint::convex(const DblVec& /*x*/, sco::Model* model)
 {
@@ -403,16 +390,7 @@ JointVelEqConstraint::JointVelEqConstraint(VarArray vars,
   }
 }
 
-DblVec JointVelEqConstraint::value(const DblVec& xvec)
-{
-  // Convert vector from optimization to trajectory
-  Eigen::MatrixXd traj = getTraj(xvec, vars_);
-  // Takes diff b/n the subsequent rows and subtract each row by the targets_ vector
-  Eigen::MatrixXd diff = (diffAxis0(traj.block(first_step_, 0, last_step_ - first_step_ + 1, traj.cols()))).rowwise() -
-                         targets_.transpose();
-  // Squares it, multiplies it by a diagonal matrix of coefficients, and converts to vector
-  return trajopt_common::toDblVec((diff.array().square()).matrix() * coeffs_.asDiagonal());
-}
+DblVec JointVelEqConstraint::value(const DblVec& xvec) { return jointResiduals(expr_vec_, xvec); }
 sco::ConvexConstraints::Ptr JointVelEqConstraint::convex(const DblVec& /*x*/, sco::Model* model)
 {
   auto out = std::make_shared<sco::ConvexConstraints>(model);
@@ -469,22 +447,7 @@ JointVelIneqConstraint::JointVelIneqConstraint(VarArray vars,
   }
 }
 
-DblVec JointVelIneqConstraint::value(const DblVec& xvec)
-{
-  // Convert vector from optimization to trajectory
-  Eigen::MatrixXd traj = getTraj(xvec, vars_);
-  // Takes diff b/n the subsequent rows to get velocity
-  Eigen::MatrixXd vel = diffAxis0(traj.block(first_step_, 0, last_step_ - first_step_ + 1, traj.cols()));
-  // Subtract targets_ to center about 0 and then subtract from tolerance
-  Eigen::MatrixXd diff0 = (vel.rowwise() - targets_.transpose());
-  const Eigen::MatrixXd diff1 = (diff0.rowwise() - upper_tols_.transpose()) * coeffs_.asDiagonal();
-  const Eigen::MatrixXd diff2 = ((diff0 * -1).rowwise() + lower_tols_.transpose()) * coeffs_.asDiagonal();
-  // Applies hinge, multiplies it by a diagonal matrix of coefficients, sums each corresponding value, and converts to
-  // vector
-  Eigen::MatrixXd out(diff1.rows(), diff1.cols() + diff2.cols());
-  out << diff1, diff2;
-  return trajopt_common::toDblVec(out.cwiseMax(0));
-}
+DblVec JointVelIneqConstraint::value(const DblVec& xvec) { return jointResiduals(expr_vec_, xvec); }
 
 sco::ConvexConstraints::Ptr JointVelIneqConstraint::convex(const DblVec& /*x*/, sco::Model* model)
 {
@@ -654,17 +617,7 @@ JointAccEqConstraint::JointAccEqConstraint(VarArray vars,
   }
 }
 
-DblVec JointAccEqConstraint::value(const DblVec& xvec)
-{
-  // Convert vector from optimization to trajectory
-  Eigen::MatrixXd traj = getTraj(xvec, vars_);
-  // Takes diff b/n the subsequent rows and subtract each row by the targets_ vector
-  Eigen::MatrixXd diff =
-      (diffAxis0(diffAxis0(traj.block(first_step_, 0, last_step_ - first_step_ + 1, traj.cols())))).rowwise() -
-      targets_.transpose();
-  // Squares it, multiplies it by a diagonal matrix of coefficients, and converts to vector
-  return trajopt_common::toDblVec((diff.array().square()).matrix() * coeffs_.asDiagonal());
-}
+DblVec JointAccEqConstraint::value(const DblVec& xvec) { return jointResiduals(expr_vec_, xvec); }
 sco::ConvexConstraints::Ptr JointAccEqConstraint::convex(const DblVec& /*x*/, sco::Model* model)
 {
   auto out = std::make_shared<sco::ConvexConstraints>(model);
@@ -723,22 +676,7 @@ JointAccIneqConstraint::JointAccIneqConstraint(VarArray vars,
   }
 }
 
-DblVec JointAccIneqConstraint::value(const DblVec& xvec)
-{
-  // Convert vector from optimization to trajectory
-  Eigen::MatrixXd traj = getTraj(xvec, vars_);
-  // Takes diff b/n the subsequent rows to get velocity
-  Eigen::MatrixXd acc = diffAxis0(diffAxis0(traj.block(first_step_, 0, last_step_ - first_step_ + 1, traj.cols())));
-  // Subtract targets_ to center about 0 and then subtract from tolerance
-  Eigen::MatrixXd diff0 = (acc.rowwise() - targets_.transpose());
-  const Eigen::MatrixXd diff1 = (diff0.rowwise() - upper_tols_.transpose()) * coeffs_.asDiagonal();
-  const Eigen::MatrixXd diff2 = ((diff0 * -1).rowwise() + lower_tols_.transpose()) * coeffs_.asDiagonal();
-  // Applies hinge, multiplies it by a diagonal matrix of coefficients, sums each corresponding value, and converts to
-  // vector
-  Eigen::MatrixXd out(diff1.rows(), diff1.cols() + diff2.cols());
-  out << diff1, diff2;
-  return trajopt_common::toDblVec(out.cwiseMax(0));
-}
+DblVec JointAccIneqConstraint::value(const DblVec& xvec) { return jointResiduals(expr_vec_, xvec); }
 
 sco::ConvexConstraints::Ptr JointAccIneqConstraint::convex(const DblVec& /*x*/, sco::Model* model)
 {
@@ -913,18 +851,7 @@ JointJerkEqConstraint::JointJerkEqConstraint(VarArray vars,
   }
 }
 
-DblVec JointJerkEqConstraint::value(const DblVec& xvec)
-{
-  // Convert vector from optimization to trajectory
-  Eigen::MatrixXd traj = getTraj(xvec, vars_);
-  // Takes diff b/n the subsequent rows and subtract each row by the targets_ vector
-  Eigen::MatrixXd diff =
-      (diffAxis0(diffAxis0(diffAxis0(traj.block(first_step_, 0, last_step_ - first_step_ + 1, traj.cols())))))
-          .rowwise() -
-      targets_.transpose();
-  // Squares it, multiplies it by a diagonal matrix of coefficients, and converts to vector
-  return trajopt_common::toDblVec((diff.array().square()).matrix() * coeffs_.asDiagonal());
-}
+DblVec JointJerkEqConstraint::value(const DblVec& xvec) { return jointResiduals(expr_vec_, xvec); }
 sco::ConvexConstraints::Ptr JointJerkEqConstraint::convex(const DblVec& /*x*/, sco::Model* model)
 {
   auto out = std::make_shared<sco::ConvexConstraints>(model);
@@ -983,23 +910,7 @@ JointJerkIneqConstraint::JointJerkIneqConstraint(VarArray vars,
   }
 }
 
-DblVec JointJerkIneqConstraint::value(const DblVec& xvec)
-{
-  // Convert vector from optimization to trajectory
-  Eigen::MatrixXd traj = getTraj(xvec, vars_);
-  // Takes diff b/n the subsequent rows to get jerk
-  Eigen::MatrixXd jerk =
-      diffAxis0(diffAxis0(diffAxis0(traj.block(first_step_, 0, last_step_ - first_step_ + 1, traj.cols()))));
-  // Subtract targets_ to center about 0 and then subtract from tolerance
-  Eigen::MatrixXd diff0 = (jerk.rowwise() - targets_.transpose());
-  const Eigen::MatrixXd diff1 = (diff0.rowwise() - upper_tols_.transpose()) * coeffs_.asDiagonal();
-  const Eigen::MatrixXd diff2 = ((diff0 * -1).rowwise() + lower_tols_.transpose()) * coeffs_.asDiagonal();
-  // Applies hinge, multiplies it by a diagonal matrix of coefficients, sums each corresponding value, and converts to
-  // vector
-  Eigen::MatrixXd out(diff1.rows(), diff1.cols() + diff2.cols());
-  out << diff1, diff2;
-  return trajopt_common::toDblVec(out.cwiseMax(0));
-}
+DblVec JointJerkIneqConstraint::value(const DblVec& xvec) { return jointResiduals(expr_vec_, xvec); }
 
 sco::ConvexConstraints::Ptr JointJerkIneqConstraint::convex(const DblVec& /*x*/, sco::Model* model)
 {

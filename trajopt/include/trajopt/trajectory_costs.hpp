@@ -82,15 +82,15 @@ private:
 class JointPosEqConstraint : public sco::EqConstraint
 {
 public:
-  /** @brief Forms error in QuadExpr - independent of penalty type */
+  /** @brief Build weighted affine joint constraints. */
   JointPosEqConstraint(VarArray vars,
                        const Eigen::Ref<const Eigen::VectorXd>& coeffs,
                        const Eigen::Ref<const Eigen::VectorXd>& targets,
                        int first_step,
                        int last_step);
-  /** @brief Convexifies cost expression - In this case, it is already quadratic so there's nothing to do */
+  /** @brief Return the exact affine model. */
   sco::ConvexConstraints::Ptr convex(const DblVec& x, sco::Model* model) override;
-  /** @brief Numerically evaluate cost given the vector of values */
+  /** @brief Signed residuals in model order, upper then lower for each bounded joint. */
   DblVec value(const DblVec&) override;
 
   sco::VarVector getVars() override { return vars_.flatten(); }
@@ -113,7 +113,7 @@ private:
 class JointPosIneqConstraint : public sco::IneqConstraint
 {
 public:
-  /** @brief Forms error in QuadExpr - independent of penalty type */
+  /** @brief Build weighted affine joint constraints. */
   JointPosIneqConstraint(VarArray vars,
                          const Eigen::Ref<const Eigen::VectorXd>& coeffs,
                          const Eigen::Ref<const Eigen::VectorXd>& targets,
@@ -121,9 +121,9 @@ public:
                          const Eigen::Ref<const Eigen::VectorXd>& lower_limits,
                          int first_step,
                          int last_step);
-  /** @brief Convexifies cost expression - In this case, it is already quadratic so there's nothing to do */
+  /** @brief Return the exact affine model. */
   sco::ConvexConstraints::Ptr convex(const DblVec& x, sco::Model* model) override;
-  /** @brief Numerically evaluate cost given the vector of values */
+  /** @brief Signed residuals in model order, upper then lower for each bounded joint. */
   DblVec value(const DblVec&) override;
   sco::VarVector getVars() override { return vars_.flatten(); }
 
@@ -215,15 +215,15 @@ private:
 class JointVelEqConstraint : public sco::EqConstraint
 {
 public:
-  /** @brief Forms error in QuadExpr - independent of penalty type */
+  /** @brief Build weighted affine joint constraints. */
   JointVelEqConstraint(VarArray vars,
                        const Eigen::Ref<const Eigen::VectorXd>& coeffs,
                        const Eigen::Ref<const Eigen::VectorXd>& targets,
                        int first_step,
                        int last_step);
-  /** @brief Convexifies cost expression - In this case, it is already quadratic so there's nothing to do */
+  /** @brief Return the exact affine model. */
   sco::ConvexConstraints::Ptr convex(const DblVec& x, sco::Model* model) override;
-  /** @brief Numerically evaluate cost given the vector of values */
+  /** @brief Signed residuals in model order, upper then lower for each bounded joint. */
   DblVec value(const DblVec&) override;
 
   sco::VarVector getVars() override { return vars_.flatten(); }
@@ -246,7 +246,7 @@ private:
 class JointVelIneqConstraint : public sco::IneqConstraint
 {
 public:
-  /** @brief Forms error in QuadExpr - independent of penalty type */
+  /** @brief Build weighted affine joint constraints. */
   JointVelIneqConstraint(VarArray vars,
                          const Eigen::Ref<const Eigen::VectorXd>& coeffs,
                          const Eigen::Ref<const Eigen::VectorXd>& targets,
@@ -254,9 +254,9 @@ public:
                          const Eigen::Ref<const Eigen::VectorXd>& lower_limits,
                          int first_step,
                          int last_step);
-  /** @brief Convexifies cost expression - In this case, it is already quadratic so there's nothing to do */
+  /** @brief Return the exact affine model. */
   sco::ConvexConstraints::Ptr convex(const DblVec& x, sco::Model* model) override;
-  /** @brief Numerically evaluate cost given the vector of values */
+  /** @brief Signed residuals in model order, upper then lower for each bounded joint. */
   DblVec value(const DblVec&) override;
   sco::VarVector getVars() override { return vars_.flatten(); }
 
@@ -348,15 +348,15 @@ private:
 class JointAccEqConstraint : public sco::EqConstraint
 {
 public:
-  /** @brief Forms error in a vector of AffExpr - independent of penalty type */
+  /** @brief Build weighted affine joint constraints. */
   JointAccEqConstraint(VarArray vars,
                        const Eigen::Ref<const Eigen::VectorXd>& coeffs,
                        const Eigen::Ref<const Eigen::VectorXd>& targets,
                        int first_step,
                        int last_step);
-  /** @brief Convexifies cost expression - In this case, it is already quadratic so there's nothing to do */
+  /** @brief Return the exact affine model. */
   sco::ConvexConstraints::Ptr convex(const DblVec& x, sco::Model* model) override;
-  /** @brief Numerically evaluate cost given the vector of values */
+  /** @brief Signed residuals in model order, upper then lower for each bounded joint. */
   DblVec value(const DblVec&) override;
 
   sco::VarVector getVars() override { return vars_.flatten(); }
@@ -379,7 +379,7 @@ private:
 class JointAccIneqConstraint : public sco::IneqConstraint
 {
 public:
-  /** @brief Forms error in a vector of AffExpr - independent of penalty type */
+  /** @brief Build weighted affine joint constraints. */
   JointAccIneqConstraint(VarArray vars,
                          const Eigen::Ref<const Eigen::VectorXd>& coeffs,
                          const Eigen::Ref<const Eigen::VectorXd>& targets,
@@ -387,9 +387,9 @@ public:
                          const Eigen::Ref<const Eigen::VectorXd>& lower_limits,
                          int first_step,
                          int last_step);
-  /** @brief Convexifies cost expression - In this case, it is already quadratic so there's nothing to do */
+  /** @brief Return the exact affine model. */
   sco::ConvexConstraints::Ptr convex(const DblVec& x, sco::Model* model) override;
-  /** @brief Numerically evaluate cost given the vector of values */
+  /** @brief Signed residuals in model order, upper then lower for each bounded joint. */
   DblVec value(const DblVec&) override;
   sco::VarVector getVars() override { return vars_.flatten(); }
 
@@ -481,15 +481,15 @@ private:
 class JointJerkEqConstraint : public sco::EqConstraint
 {
 public:
-  /** @brief Forms error in a vector of AffExpr - independent of penalty type */
+  /** @brief Build weighted affine joint constraints. */
   JointJerkEqConstraint(VarArray vars,
                         const Eigen::Ref<const Eigen::VectorXd>& coeffs,
                         const Eigen::Ref<const Eigen::VectorXd>& targets,
                         int first_step,
                         int last_step);
-  /** @brief Convexifies cost expression - In this case, it is already quadratic so there's nothing to do */
+  /** @brief Return the exact affine model. */
   sco::ConvexConstraints::Ptr convex(const DblVec& x, sco::Model* model) override;
-  /** @brief Numerically evaluate cost given the vector of values */
+  /** @brief Signed residuals in model order, upper then lower for each bounded joint. */
   DblVec value(const DblVec&) override;
 
   sco::VarVector getVars() override { return vars_.flatten(); }
@@ -512,7 +512,7 @@ private:
 class JointJerkIneqConstraint : public sco::IneqConstraint
 {
 public:
-  /** @brief Forms error in a vector of AffExpr - independent of penalty type */
+  /** @brief Build weighted affine joint constraints. */
   JointJerkIneqConstraint(VarArray vars,
                           const Eigen::Ref<const Eigen::VectorXd>& coeffs,
                           const Eigen::Ref<const Eigen::VectorXd>& targets,
@@ -520,9 +520,9 @@ public:
                           const Eigen::Ref<const Eigen::VectorXd>& lower_limits,
                           int first_step,
                           int last_step);
-  /** @brief Convexifies cost expression - In this case, it is already quadratic so there's nothing to do */
+  /** @brief Return the exact affine model. */
   sco::ConvexConstraints::Ptr convex(const DblVec& x, sco::Model* model) override;
-  /** @brief Numerically evaluate cost given the vector of values */
+  /** @brief Signed residuals in model order, upper then lower for each bounded joint. */
   DblVec value(const DblVec&) override;
   sco::VarVector getVars() override { return vars_.flatten(); }
 

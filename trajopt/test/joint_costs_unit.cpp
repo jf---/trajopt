@@ -13,6 +13,7 @@ TRAJOPT_IGNORE_WARNINGS_POP
 
 #include <trajopt/plot_callback.hpp>
 #include <trajopt/utils.hpp>
+#include <trajopt/trajectory_costs.hpp>
 #include <trajopt/problem_description.hpp>
 #include <trajopt_sco/optimizers.hpp>
 #include <trajopt_common/clock.hpp>
@@ -29,6 +30,65 @@ using namespace tesseract::kinematics;
 using namespace tesseract::visualization;
 using namespace tesseract::scene_graph;
 using namespace tesseract::common;
+
+TEST(JointResiduals, SignedRowsMatchTheAffineModel)  // NOLINT
+{
+  sco::OptProb problem;
+  VarArray vars;
+  AddVarArray(problem, 5, 2, "q", vars);
+  // Dyadic step makes these finite differences exact. Ignore the first row.
+  constexpr double step = 1.0 / 256;
+  const sco::DblVec x{ 19, -21, 0, 0, step, -2 * step, 4 * step, -4 * step, 12 * step, -7 * step };
+  const Eigen::Vector2d weights(2, 3);
+  const Eigen::Vector2d targets(4 * step, -step);
+  const Eigen::Vector2d upper(2 * step, step);
+  const Eigen::Vector2d lower(-step, -2 * step);
+
+  const auto check = [&](auto eq, auto band, const sco::DblVec& expected) {
+    SCOPED_TRACE(eq.name());
+    sco::DblVec residuals;
+    sco::DblVec bounds;
+    for (std::size_t row = 0; row < expected.size(); ++row)
+    {
+      const auto joint = static_cast<Eigen::Index>(row % 2);
+      const double residual = expected[row] * step;
+      residuals.push_back(residual);
+      bounds.push_back(residual - weights[joint] * upper[joint]);
+      bounds.push_back(weights[joint] * lower[joint] - residual);
+    }
+    EXPECT_EQ(eq.value(x), residuals);
+    EXPECT_EQ(band.value(x), bounds);
+    EXPECT_EQ(eq.violations(x), eq.convex(x, problem.getModel().get())->violations(x));
+    EXPECT_EQ(band.violations(x), band.convex(x, problem.getModel().get())->violations(x));
+  };
+  check(JointPosEqConstraint(vars, weights, targets, 1, 4),
+        JointPosIneqConstraint(vars, weights, targets, upper, lower, 1, 4),
+        { -8, 3, -6, -3, 0, -9, 16, -18 });
+  check(JointVelEqConstraint(vars, weights, targets, 1, 4),
+        JointVelIneqConstraint(vars, weights, targets, upper, lower, 1, 4),
+        { -6, -3, -2, -3, 8, -6 });
+  check(JointAccEqConstraint(vars, weights, targets, 1, 4),
+        JointAccIneqConstraint(vars, weights, targets, upper, lower, 1, 4),
+        { -4, 3, 2, 0 });
+  check(JointJerkEqConstraint(vars, weights, targets, 1, 4),
+        JointJerkIneqConstraint(vars, weights, targets, upper, lower, 1, 4),
+        { -2, 0 });
+}
+
+TEST(JointResiduals, SmallPositionMissExceedsConstraintToleranceButCostIsQuadratic)  // NOLINT
+{
+  sco::OptProb problem;
+  VarArray vars;
+  AddVarArray(problem, 1, 1, "q", vars);
+  const auto weight = Eigen::VectorXd::Ones(1);
+  const auto goal = Eigen::VectorXd::Zero(1);
+  constexpr double miss = 1.0 / 256;
+  JointPosEqConstraint equality(vars, weight, goal, 0, 0);
+  JointPosEqCost cost(vars, weight, goal, 0, 0);
+  EXPECT_EQ(equality.value({ -miss }), sco::DblVec{ -miss });
+  EXPECT_GT(equality.violation({ -miss }), sco::BasicTrustRegionSQPParameters().cnt_tolerance);
+  EXPECT_EQ(cost.value({ -miss }), miss * miss);
+}
 
 static const bool plotting = false; /**< Enable plotting */
 
