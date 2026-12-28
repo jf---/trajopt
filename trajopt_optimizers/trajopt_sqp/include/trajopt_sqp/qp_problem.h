@@ -2,6 +2,8 @@
 #define TRAJOPT_SQP_QP_PROBLEM_BASE_H
 
 #include <memory>
+#include <vector>
+#include <trajopt_ifopt/core/bounds.h>
 #include <trajopt_ifopt/core/eigen_types.h>
 #include <trajopt_ifopt/fwd.h>
 #include <trajopt_sqp/types.h>
@@ -52,6 +54,9 @@ public:
 
   /** @brief Get the current Optimization variable values */
   virtual Eigen::VectorXd getVariableValues() const = 0;
+
+  /** @brief Original NLP bounds in getVariableValues() order, independent of the trust box and QP slacks. */
+  virtual std::vector<trajopt_ifopt::Bounds> getVariableBounds() const = 0;
 
   /** @brief Run the full convexification routine */
   virtual void convexify() = 0;

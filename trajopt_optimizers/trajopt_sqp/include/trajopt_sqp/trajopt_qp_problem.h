@@ -36,6 +36,8 @@ public:
 
   Eigen::VectorXd getVariableValues() const override;
 
+  std::vector<trajopt_ifopt::Bounds> getVariableBounds() const override;
+
   void convexify() override;
 
   double evaluateTotalConvexCost(const Eigen::Ref<const Eigen::VectorXd>& var_vals) const override;

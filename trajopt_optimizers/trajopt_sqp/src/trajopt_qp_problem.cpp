@@ -1286,6 +1286,11 @@ Eigen::VectorXd TrajOptQPProblem::getVariableValues() const
   return std::as_const<Implementation>(*impl_).getVariableValues();
 }
 
+std::vector<trajopt_ifopt::Bounds> TrajOptQPProblem::getVariableBounds() const
+{
+  return impl_->variables->getBounds();
+}
+
 // NOLINTNEXTLINE
 void TrajOptQPProblem::convexify() { impl_->convexify(); }
 

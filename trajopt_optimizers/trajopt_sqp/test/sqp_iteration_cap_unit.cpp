@@ -28,6 +28,9 @@ TRAJOPT_IGNORE_WARNINGS_PUSH
 #include <tesseract/common/logging.h>
 TRAJOPT_IGNORE_WARNINGS_POP
 
+#include <cmath>
+#include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -156,6 +159,181 @@ TEST_F(SQPIterationCap, EachPenaltyIterationGetsItsOwnIterationBudget)  // NOLIN
   EXPECT_EQ(solver.getResults().overall_iteration, 9);
   EXPECT_EQ(solver.getResults().convexify_iteration, 3);
   EXPECT_NEAR(solver.getResults().best_var_vals[0], 0.09, 1e-3);
+}
+
+TEST_F(SQPIterationCap, SmallImprovementKeepsTheBoundedSeed)  // NOLINT
+{
+  // Both seeds are 0.005 from the target. Even reaching it saves less than min_approx_improve.
+  for (const double seed : { 1.005, 0.995 })
+  {
+    auto qp = makeProblem(std::nullopt, 1.0);
+    qp->setVariables(&seed);
+    ASSERT_EQ(qp->getVariableValues()[0], seed);
+    auto solver = makeSolver();
+    solver.solve(qp);
+
+    ASSERT_EQ(solver.getStatus(), SQPStatus::kConverged);
+    const auto& result = solver.getResults();
+    ASSERT_EQ(result.overall_iteration, 1);
+    EXPECT_LT(result.approx_merit_improve, solver.params.min_approx_improve);
+    const double expected = seed > 1.0 ? 1.0 : seed;
+    EXPECT_EQ(result.best_var_vals[0], expected);
+    EXPECT_EQ(qp->getVariableValues()[0], expected);
+    EXPECT_EQ(result.best_costs[0], (1.0 - expected) * (1.0 - expected));
+    EXPECT_EQ(result.best_exact_merit, result.best_costs[0]);
+  }
+}
+
+TEST_F(SQPIterationCap, InitChecksConstraintsAtTheProjectedSeed)  // NOLINT
+{
+  const double seed = -1.005;
+  auto qp = makeProblem(seed, -1.0);  // Only the unprojected seed satisfies the pin.
+  qp->setVariables(&seed);
+  auto solver = makeSolver();
+  ASSERT_TRUE(solver.init(qp));
+  EXPECT_EQ(qp->getVariableValues()[0], -1.0);
+  EXPECT_EQ(solver.getResults().best_var_vals[0], -1.0);
+  EXPECT_EQ(solver.getResults().best_constraint_violations.raw[0], -1.0 - seed);
+  EXPECT_FALSE(solver.verifySQPSolverConvergence());
+}
+
+TEST_F(SQPIterationCap, RejectNonFiniteSeedBeforeConvexification)  // NOLINT
+{
+  for (const double seed : { std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity() })
+  {
+    auto qp = makeProblem();
+    qp->setVariables(&seed);
+    auto scripted =
+        std::make_shared<trajopt_sqp::test::ScriptedQPSolver>(std::make_shared<trajopt_sqp::OSQPEigenSolver>());
+    trajopt_sqp::TrustRegionSQPSolver solver(scripted);
+    EXPECT_FALSE(solver.init(qp));
+    EXPECT_EQ(solver.getStatus(), SQPStatus::kQPSolveFailed);
+    solver.solve(qp);
+    EXPECT_EQ(solver.getStatus(), SQPStatus::kQPSolveFailed);
+    EXPECT_EQ(scripted->solves, 0);
+    EXPECT_FALSE(qp->getVariableValues().allFinite());
+  }
+}
+
+namespace
+{
+// Report failed backend operations after forwarding so a caller ignoring the
+// status can still solve a numerically valid but unacknowledged problem.
+class RejectingSolver final : public trajopt_sqp::test::ScriptedQPSolver
+{
+public:
+  RejectingSolver() : ScriptedQPSolver(std::make_shared<trajopt_sqp::OSQPEigenSolver>()) {}
+
+  bool accept_init{ true };
+  bool accept_warm_start{ true };
+  int accepted_gradients{ std::numeric_limits<int>::max() };
+  int accepted_bounds{ std::numeric_limits<int>::max() };
+
+  bool init(Eigen::Index nv, Eigen::Index nc) override { return ScriptedQPSolver::init(nv, nc) && accept_init; }
+
+  bool updateGradient(const Eigen::Ref<const Eigen::VectorXd>& gradient) override
+  {
+    return ScriptedQPSolver::updateGradient(gradient) && accepted_gradients-- > 0;
+  }
+
+  bool updateBounds(const Eigen::Ref<const Eigen::VectorXd>& lower,
+                    const Eigen::Ref<const Eigen::VectorXd>& upper) override
+  {
+    return ScriptedQPSolver::updateBounds(lower, upper) && accepted_bounds-- > 0;
+  }
+
+  bool setWarmStart(const trajopt_sqp::QPProblem& problem) override
+  {
+    return ScriptedQPSolver::setWarmStart(problem) && accept_warm_start;
+  }
+};
+
+class TrialSolver final : public trajopt_sqp::test::ScriptedQPSolver
+{
+public:
+  explicit TrialSolver(double trial) : ScriptedQPSolver(std::make_shared<trajopt_sqp::OSQPEigenSolver>()), trial_(trial)
+  {
+  }
+
+  Eigen::VectorXd getSolution() override
+  {
+    auto trial = ScriptedQPSolver::getSolution();
+    trial[0] = trial_;
+    return trial;
+  }
+
+private:
+  double trial_;
+};
+}  // namespace
+
+TEST_F(SQPIterationCap, RejectedSetupNeverReachesSolve)  // NOLINT
+{
+  for (const auto& reject :
+       std::vector<std::function<void(RejectingSolver&)>>{ [](auto& solver) { solver.accept_init = false; },
+                                                           [](auto& solver) { solver.accepted_gradients = 0; },
+                                                           [](auto& solver) { solver.accepted_bounds = 0; },
+                                                           [](auto& solver) { solver.accept_warm_start = false; } })
+  {
+    auto backend = std::make_shared<RejectingSolver>();
+    reject(*backend);
+    trajopt_sqp::TrustRegionSQPSolver solver(backend);
+    solver.solve(makeProblem());
+    EXPECT_EQ(solver.getStatus(), SQPStatus::kQPSolveFailed);
+    EXPECT_EQ(backend->solves, 0);
+  }
+}
+
+TEST_F(SQPIterationCap, RejectedRebuildCannotUsePartialData)  // NOLINT
+{
+  auto backend = std::make_shared<RejectingSolver>();
+  backend->accepted_gradients = 1;
+  trajopt_sqp::TrustRegionSQPSolver solver(backend);
+  solver.solve(makeProblem());
+  EXPECT_EQ(solver.getStatus(), SQPStatus::kQPSolveFailed);
+  EXPECT_EQ(backend->inits, 2);
+  EXPECT_EQ(backend->solves, 1);
+}
+
+TEST_F(SQPIterationCap, RejectedTrustBoxChangeStopsBeforeNextSolve)  // NOLINT
+{
+  for (const bool first_succeeds : { false, true })
+  {
+    auto backend = std::make_shared<RejectingSolver>();
+    backend->accepted_bounds = 1;
+    backend->script.push_back({ first_succeeds });
+    trajopt_sqp::TrustRegionSQPSolver solver(backend);
+    solver.solve(makeProblem());
+    EXPECT_EQ(solver.getStatus(), SQPStatus::kQPSolveFailed);
+    EXPECT_EQ(backend->solves, 1);
+  }
+}
+
+TEST_F(SQPIterationCap, TrialAtNumericalBoundUsesFeasiblePointForBothCosts)  // NOLINT
+{
+  // One representable step outside the feasible interval is still outside.
+  const double target = std::nextafter(1.0, 2.0);
+  auto qp = makeProblem(std::nullopt, target);
+  trajopt_sqp::TrustRegionSQPSolver solver(std::make_shared<TrialSolver>(target));
+  solver.params.initial_trust_box_size = 1.0;
+  solver.solve(qp);
+  ASSERT_EQ(solver.getStatus(), SQPStatus::kConverged);
+  const auto& result = solver.getResults();
+  EXPECT_EQ(qp->getVariableValues()[0], 1.0);
+  EXPECT_EQ(result.best_var_vals[0], 1.0);
+  EXPECT_EQ(result.new_var_vals[0], 1.0);
+  EXPECT_EQ(result.best_costs[0], (target - 1.0) * (target - 1.0));
+}
+
+TEST_F(SQPIterationCap, RejectNonFiniteTrialWithoutPublishingIt)  // NOLINT
+{
+  auto qp = makeProblem();
+  trajopt_sqp::TrustRegionSQPSolver solver(std::make_shared<TrialSolver>(std::numeric_limits<double>::quiet_NaN()));
+  solver.params.max_qp_solver_failures = 0;
+  solver.solve(qp);
+  EXPECT_EQ(solver.getStatus(), SQPStatus::kQPSolveFailed);
+  EXPECT_EQ(qp->getVariableValues()[0], 0.0);
+  EXPECT_EQ(solver.getResults().best_var_vals[0], 0.0);
 }
 
 TEST_F(SQPIterationCap, ZeroIterationBudgetEndsWithoutAStep)  // NOLINT

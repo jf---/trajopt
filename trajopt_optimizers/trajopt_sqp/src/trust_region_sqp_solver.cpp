@@ -27,19 +27,42 @@
  * limitations under the License.
  */
 #include <trajopt_ifopt/core/eigen_types.h>
+#include <trajopt_ifopt/core/bounds.h>
 #include <trajopt_sqp/trust_region_sqp_solver.h>
 #include <trajopt_sqp/qp_problem.h>
 #include <trajopt_sqp/qp_solver.h>
 #include <trajopt_sqp/sqp_callback.h>
 
 #include <tesseract/common/logging.h>
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cassert>
 
 namespace trajopt_sqp
 {
 namespace
 {
+// The physical variables precede any slack variables in a trial. Evaluate both
+// the convex model and the real problem at exactly the point that may be kept.
+bool projectVariables(Eigen::Ref<Eigen::VectorXd> x, const QPProblem& problem)
+{
+  const auto bounds = problem.getVariableBounds();
+  if (x.size() != problem.getNumNLPVars() || x.size() != static_cast<Eigen::Index>(bounds.size()) || !x.allFinite())
+    return false;
+
+  for (Eigen::Index i = 0; i < x.size(); ++i)
+  {
+    const auto& bound = bounds[static_cast<std::size_t>(i)];
+    const double lower = bound.getLower();
+    const double upper = bound.getUpper();
+    if (!(lower <= upper))
+      return false;
+    x[i] = std::clamp(x[i], lower, upper);
+  }
+  return x.allFinite();
+}
+
 /** @brief Evaluate the merit: the summed costs plus each merit unit's weighted violation times its coefficient. */
 double meritValue(const Eigen::VectorXd& costs,
                   const ConstraintViolations& violations,
@@ -58,11 +81,27 @@ bool TrustRegionSQPSolver::init(QPProblem::Ptr qp_prob)
   qp_problem = std::move(qp_prob);
 
   // The QP solver may hold another problem's data and warm start: the first step of every solve sets it up afresh
-  qp_solver->clear();
+  if (!qp_solver->clear())
+  {
+    TESSERACT_LOG_ERROR("QP backend failed to clear the previous problem");
+    status_ = SQPStatus::kQPSolveFailed;
+    return false;
+  }
 
   // Initialize optimization parameters
   results_ = SQPResults(qp_problem->getNumNLPVars(), qp_problem->getNumNLPConstraints(), qp_problem->getNumNLPCosts());
-  results_.best_var_vals = qp_problem->getVariableValues();
+  // A small predicted improvement can end the solve before any trial is accepted.
+  const Eigen::VectorXd seed = qp_problem->getVariableValues();
+  results_.best_var_vals = seed;
+  if (!projectVariables(results_.best_var_vals, *qp_problem))
+  {
+    TESSERACT_LOG_ERROR("Invalid SQP initial variables or bounds");
+    status_ = SQPStatus::kQPSolveFailed;
+    return false;
+  }
+  if (results_.best_var_vals != seed)
+    qp_problem->setVariables(results_.best_var_vals.data());
+
   results_.merit_error_coeffs =
       Eigen::VectorXd::Constant(qp_problem->getNumNLPConstraints(), params.initial_merit_error_coeff);
 
@@ -106,7 +145,8 @@ void TrustRegionSQPSolver::solve(const QPProblem::Ptr& qp_problem)
   auto start_time = Clock::now();
 
   // Initialize solver
-  init(qp_problem);
+  if (!init(qp_problem))
+    return;
 
   // Penalty Iteration Loop
   for (int penalty_iteration = 0; penalty_iteration < params.max_merit_coeff_increases; penalty_iteration++)
@@ -230,32 +270,22 @@ bool TrustRegionSQPSolver::stepSQPSolver()
   const bool first_time = qp_solver->getSolverStatus() == QPSolverStatus::kUninitialized;
   const bool dims_changed = (nv != qp_solver->getNumVars() || nc != qp_solver->getNumConstraints());
 
-  if (first_time || dims_changed)
+  const auto update_problem = [&]() {
+    return qp_solver->updateHessianMatrix(qp_problem->getHessian()) &&
+           qp_solver->updateGradient(qp_problem->getGradient()) &&
+           qp_solver->updateLinearConstraintsMatrix(qp_problem->getConstraintMatrix()) &&
+           qp_solver->updateBounds(qp_problem->getBoundsLower(), qp_problem->getBoundsUpper());
+  };
+
+  // A new sparsity pattern may require new storage even when the sizes agree.
+  // Never send a partially populated problem to solve().
+  if (first_time || dims_changed || !update_problem())
   {
-    qp_solver->clear();
-    qp_solver->init(nv, nc);
-    qp_solver->updateHessianMatrix(qp_problem->getHessian());
-    qp_solver->updateGradient(qp_problem->getGradient());
-    qp_solver->updateLinearConstraintsMatrix(qp_problem->getConstraintMatrix());
-    qp_solver->updateBounds(qp_problem->getBoundsLower(), qp_problem->getBoundsUpper());
-    qp_solver->setWarmStart(*qp_problem);
-  }
-  else
-  {
-    // try update-in-place
-    if (!qp_solver->updateHessianMatrix(qp_problem->getHessian()) ||
-        !qp_solver->updateGradient(qp_problem->getGradient()) ||
-        !qp_solver->updateLinearConstraintsMatrix(qp_problem->getConstraintMatrix()) ||
-        !qp_solver->updateBounds(qp_problem->getBoundsLower(), qp_problem->getBoundsUpper()))
+    if (!qp_solver->clear() || !qp_solver->init(nv, nc) || !update_problem() || !qp_solver->setWarmStart(*qp_problem))
     {
-      // pattern likely changed; fall back to full rebuild
-      qp_solver->clear();
-      qp_solver->init(nv, nc);
-      qp_solver->updateHessianMatrix(qp_problem->getHessian());
-      qp_solver->updateGradient(qp_problem->getGradient());
-      qp_solver->updateLinearConstraintsMatrix(qp_problem->getConstraintMatrix());
-      qp_solver->updateBounds(qp_problem->getBoundsLower(), qp_problem->getBoundsUpper());
-      qp_solver->setWarmStart(*qp_problem);
+      TESSERACT_LOG_ERROR("QP backend rejected problem setup");
+      status_ = SQPStatus::kQPSolveFailed;
+      return true;
     }
   }
 
@@ -278,6 +308,17 @@ bool TrustRegionSQPSolver::stepSQPSolver()
 
 void TrustRegionSQPSolver::runTrustRegionLoop()
 {
+  const auto update_trust_bounds = [&]() {
+    if (!qp_solver->updateBounds(qp_problem->getBoundsLower(), qp_problem->getBoundsUpper()))
+    {
+      TESSERACT_LOG_ERROR("QP backend rejected trust region bounds");
+      status_ = SQPStatus::kQPSolveFailed;
+      return false;
+    }
+    results_.box_size = qp_problem->getBoxSize();
+    return true;
+  };
+
   results_.trust_region_iteration = 0;
   int qp_solver_failures = 0;
   while (results_.box_size.maxCoeff() >= params.min_trust_box_size)
@@ -302,8 +343,8 @@ void TrustRegionSQPSolver::runTrustRegionLoop()
       if (qp_solver_failures < params.max_qp_solver_failures)
       {
         qp_problem->scaleBoxSize(params.trust_shrink_ratio);
-        qp_solver->updateBounds(qp_problem->getBoundsLower(), qp_problem->getBoundsUpper());
-        results_.box_size = qp_problem->getBoxSize();
+        if (!update_trust_bounds())
+          return;
 
         TESSERACT_LOG_DEBUG("Shrunk trust region. New box size: {:.4f}", results_.box_size[0]);
         continue;
@@ -313,8 +354,8 @@ void TrustRegionSQPSolver::runTrustRegionLoop()
       {
         // Convex solver failed and this is the last attempt so setting the trust region to the minimum
         qp_problem->setBoxSize(Eigen::VectorXd::Constant(qp_problem->getNumNLPVars(), params.min_trust_box_size));
-        qp_solver->updateBounds(qp_problem->getBoundsLower(), qp_problem->getBoundsUpper());
-        results_.box_size = qp_problem->getBoxSize();
+        if (!update_trust_bounds())
+          return;
 
         TESSERACT_LOG_DEBUG("Shrunk trust region to minimum. New box size: {:.4f}", results_.box_size[0]);
         continue;
@@ -357,8 +398,8 @@ void TrustRegionSQPSolver::runTrustRegionLoop()
     if (results_.exact_merit_improve < 0 || results_.merit_improve_ratio < params.improve_ratio_threshold)
     {
       qp_problem->scaleBoxSize(params.trust_shrink_ratio);
-      qp_solver->updateBounds(qp_problem->getBoundsLower(), qp_problem->getBoundsUpper());
-      results_.box_size = qp_problem->getBoxSize();
+      if (!update_trust_bounds())
+        return;
 
       TESSERACT_LOG_DEBUG("Shrunk trust region. new box size: {:.4f}", results_.box_size[0]);
     }
@@ -380,8 +421,8 @@ void TrustRegionSQPSolver::runTrustRegionLoop()
       qp_problem->setVariables(results_.best_var_vals.data());
 
       qp_problem->scaleBoxSize(params.trust_expand_ratio);
-      qp_solver->updateBounds(qp_problem->getBoundsLower(), qp_problem->getBoundsUpper());
-      results_.box_size = qp_problem->getBoxSize();
+      if (!update_trust_bounds())
+        return;
       TESSERACT_LOG_DEBUG("Expanded trust region. new box size: {:.4f}", results_.box_size[0]);
       return;
     }
@@ -398,7 +439,15 @@ SQPStatus TrustRegionSQPSolver::solveQPProblem()
 
   if (succeed)
   {
-    results_.new_var_vals = qp_solver->getSolution();
+    auto trial = qp_solver->getSolution();
+    const auto variables = qp_problem->getNumNLPVars();
+    if (trial.size() != qp_problem->getNumQPVars() || trial.size() < variables || !trial.allFinite() ||
+        !projectVariables(trial.head(variables), *qp_problem))
+    {
+      TESSERACT_LOG_ERROR("Invalid QP trial variables or bounds");
+      return SQPStatus::kQPSolveFailed;
+    }
+    results_.new_var_vals = std::move(trial);
 
     // Calculate approximate QP merits (cheap)
     qp_problem->setVariables(results_.new_var_vals.data());

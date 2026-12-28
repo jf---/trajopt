@@ -8,6 +8,8 @@
 TRAJOPT_IGNORE_WARNINGS_PUSH
 #include <gtest/gtest.h>
 #include <Eigen/Core>
+#include <array>
+#include <stdexcept>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -23,6 +25,8 @@ TRAJOPT_IGNORE_WARNINGS_POP
 #include <trajopt_sqp/types.h>
 #include <trajopt_ifopt/core/bounds.h>
 #include <trajopt_ifopt/core/constraint_set.h>
+#include <trajopt_ifopt/constraints/collision/continuous_collision_constraint.h>
+#include <trajopt_ifopt/constraints/collision/continuous_collision_evaluators.h>
 #include <trajopt_ifopt/variable_sets/nodes_variables.h>
 #include <trajopt_ifopt/variable_sets/node.h>
 #include <trajopt_ifopt/variable_sets/var.h>
@@ -270,6 +274,51 @@ TestVariables makeVariables(const std::vector<Eigen::VectorXd>& starts)
 }
 
 using trajopt_common::toVectorXd;
+
+// Two affine contact errors, 2 - x and x - 1.5, on the free end of the segment.
+class CornerEvaluator final : public trajopt_ifopt::ContinuousCollisionEvaluator
+{
+public:
+  void calcCollisionData(trajopt_common::CollisionCacheData& data,
+                         const Eigen::Ref<const Eigen::VectorXd>&,
+                         const Eigen::Ref<const Eigen::VectorXd>& end,
+                         bool,
+                         bool,
+                         std::size_t) override
+  {
+    auto& group = data.gradient_results_sets.emplace_back();
+    auto add = [&](double error, double slope) {
+      trajopt_common::GradientResults contact;
+      contact.error = error;
+      contact.error_with_buffer = error + getCollisionMarginBuffer();
+      if (contact.error_with_buffer < 0)
+        return;
+      for (auto& g : contact.gradients)
+      {
+        g.has_gradient = true;
+        g.cc_type = tesseract::collision::ContinuousCollisionType::CCType_Between;
+        g.scale = 0.5;
+        g.gradient = toVectorXd({ -slope });
+      }
+      contact.cc_gradients = contact.gradients;
+      group.add(std::move(contact));
+    };
+    add(2 - end[0], -1);
+    add(end[0] - 1.5, 1);
+  }
+
+  long getCastCount(const Eigen::Ref<const Eigen::VectorXd>&, const Eigen::Ref<const Eigen::VectorXd>&) const override
+  {
+    return 1;
+  }
+  double getCollisionMarginBuffer() const override { return 1; }
+  const tesseract::common::CollisionMarginData& getCollisionMarginData() const override
+  {
+    throw std::logic_error("unused");
+  }
+  const trajopt_common::CollisionCoeffData& getCollisionCoeffData() const override { throw std::logic_error("unused"); }
+  const tesseract::kinematics::JointGroup& getJointGroup() const override { throw std::logic_error("unused"); }
+};
 
 const double kInf = std::numeric_limits<double>::infinity();
 
@@ -1033,6 +1082,66 @@ TEST(QPProblemMerit, IfoptViolationsAreUnweighted)  // NOLINT
   const trajopt_sqp::ConstraintViolations convex = qp->evaluateConvexConstraintViolations(qp_vals);
   expectVectorNear(convex.raw, exact.raw);
   expectVectorNear(convex.weighted, exact.raw);
+}
+
+TEST(QPProblemMerit, IfoptContactPlanesShareSlack)  // NOLINT
+{
+  using namespace trajopt_ifopt;
+  const auto t = makeVariables({ toVectorXd({ 0 }), toVectorXd({ 1 }) });
+  trajopt_sqp::IfoptQPProblem qp(t.variables);
+  qp.addConstraintSet(
+      std::make_shared<LinearTestSet>(t.vars[0], "start", BoundZero, constantWeights(toVectorXd({ 1 }))));
+  const std::array<std::shared_ptr<const Var>, 2> vars{ t.vars[0], t.vars[1] };
+  auto cnt = std::make_shared<ContinuousCollisionConstraint>(std::make_shared<CornerEvaluator>(), vars, true, false);
+  qp.addConstraintSet(cnt);
+  qp.setup();
+  qp.setConstraintMeritCoeff(toVectorXd({ 3, 7 }));
+  qp.convexify();
+
+  ASSERT_EQ(qp.getNumNLPConstraints(), 2);
+  ASSERT_EQ(qp.getNumQPVars(), 5);
+  ASSERT_EQ(qp.getNumQPConstraints(), 8);
+  EXPECT_EQ(cnt->getValues()[0], 1);
+  EXPECT_EQ(cnt->getJacobian().coeff(0, 1), -1);
+  const auto& a = qp.getConstraintMatrix();
+  EXPECT_EQ(a.coeff(1, 4), -1);
+  EXPECT_EQ(a.coeff(7, 4), -1);
+  EXPECT_EQ(a.coeff(7, 0), 0);
+  EXPECT_EQ(a.coeff(7, 1), 1);
+  EXPECT_EQ(a.coeff(6, 4), 1);
+  qp.setBoxSize(toVectorXd({ 1, 1 }));
+  EXPECT_EQ(qp.getBoundsLower()[7], -kInf);
+  EXPECT_EQ(qp.getBoundsUpper()[7], 1.5);
+  EXPECT_EQ(qp.getBoundsLower()[6], 0);
+  EXPECT_EQ(qp.getGradient()[4], 7);
+
+  const auto trial = toVectorXd({ 0, 2 });
+  qp.setVariables(trial.data());
+  EXPECT_EQ(cnt->getJacobian().coeff(0, 1), 1);
+  EXPECT_EQ(qp.getExactConstraintViolations().raw[1], 0.5);
+  EXPECT_EQ(qp.evaluateConvexConstraintViolations(trial).raw[1], 0.5);
+  EXPECT_EQ(qp.evaluateConvexConstraintViolations(toVectorXd({ 0, 1.75, 0, 0, 9 })).weighted[1], 0.25);
+}
+
+TEST(QPProblemMerit, IfoptSingleContactAfterCorner)  // NOLINT
+{
+  using namespace trajopt_ifopt;
+  const auto t = makeVariables({ toVectorXd({ 0 }), toVectorXd({ 1.75 }) });
+  trajopt_sqp::IfoptQPProblem qp(t.variables);
+  const std::array<std::shared_ptr<const Var>, 2> vars{ t.vars[0], t.vars[1] };
+  qp.addConstraintSet(
+      std::make_shared<ContinuousCollisionConstraint>(std::make_shared<CornerEvaluator>(), vars, true, false));
+  qp.setup();
+  qp.convexify();
+  ASSERT_EQ(qp.getNumQPConstraints(), 5);
+  EXPECT_EQ(qp.getConstraintMatrix().coeff(0, 1), -1);
+  EXPECT_EQ(qp.getConstraintMatrix().coeff(4, 1), 1);
+  qp.setVariables(toVectorXd({ 0, 0 }).data());
+  qp.convexify();
+  EXPECT_EQ(qp.getNumQPConstraints(), 4);
+  EXPECT_EQ(qp.getBoundsUpper().size(), 4);
+  EXPECT_EQ(qp.getConstraintMatrix().coeff(0, 1), -1);
+  EXPECT_EQ(qp.evaluateConvexConstraintViolations(toVectorXd({ 0, 0 })).raw[0], 2);
 }
 
 // The solver's merit charges each set's merit coefficient against its weighted violation, and keeps the raw

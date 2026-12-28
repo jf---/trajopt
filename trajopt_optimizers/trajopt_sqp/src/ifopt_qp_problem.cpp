@@ -27,12 +27,20 @@
 #include <trajopt_ifopt/costs/absolute_cost.h>
 #include <trajopt_ifopt/core/problem.h>
 #include <trajopt_ifopt/core/composite.h>
+#include <trajopt_ifopt/constraints/collision/continuous_collision_constraint.h>
+#include <algorithm>
 #include <iostream>
 #include <cassert>
 #include <utility>
 
 namespace trajopt_sqp
 {
+namespace
+{
+// Retain the existing IFOPT coefficient cutoff for ordinary rows. Applying it
+// to only one plane of a collision maximum distorts the common linearization.
+constexpr double kJacobianCutoff = 1e-7;
+}  // namespace
 IfoptQPProblem::IfoptQPProblem(std::shared_ptr<trajopt_ifopt::Variables> variables)
   : nlp_(std::make_shared<trajopt_ifopt::Problem>(std::move(variables)))
 {
@@ -143,6 +151,11 @@ void IfoptQPProblem::setup()
 void IfoptQPProblem::setVariables(const double* x) { nlp_->setVariables(x); }
 Eigen::VectorXd IfoptQPProblem::getVariableValues() const { return nlp_->getVariableValues(); }
 
+std::vector<trajopt_ifopt::Bounds> IfoptQPProblem::getVariableBounds() const
+{
+  return nlp_->getBoundsOnOptimizationVariables();
+}
+
 void IfoptQPProblem::convexify()
 {
   // This must be called prior to updateGradient
@@ -232,7 +245,7 @@ void IfoptQPProblem::updateHessian()
     for (trajopt_ifopt::Jacobian::InnerIterator it(H_nlp, k); it; ++it)
     {
       // Keep entry but zero small values to preserve sparsity pattern (OSQP warm-start stability)
-      triplets.emplace_back(it.row(), it.col(), std::abs(it.value()) >= 1e-7 ? it.value() : 0.0);
+      triplets.emplace_back(it.row(), it.col(), std::abs(it.value()) >= kJacobianCutoff ? it.value() : 0.0);
     }
   }
   hessian_.setFromTriplets(triplets.begin(), triplets.end());
@@ -321,23 +334,12 @@ void IfoptQPProblem::linearizeConstraints()
   std::vector<T> tripletList;
   tripletList.reserve(static_cast<std::size_t>(jac.nonZeros() + num_qp_vars_) * 3);
 
-  // Add jacobian to triplet list
-  for (int k = 0; k < jac.outerSize(); ++k)  // NOLINT
-  {
-    for (trajopt_ifopt::Jacobian::InnerIterator it(jac, k); it; ++it)
-    {
-      // Originally it pruned these but it changes sparsity so we now set to zero
-      if (std::abs(it.value()) < 1e-7)
-        tripletList.emplace_back(it.row(), it.col(), 0.0);
-      else
-        tripletList.emplace_back(it.row(), it.col(), it.value());
-    }
-  }
-
   // Add the slack variables to each constraint
+  std::vector<Eigen::Index> slack(static_cast<std::size_t>(num_nlp_cnts_));
   Eigen::Index current_column_index = num_nlp_vars_;
   for (Eigen::Index i = 0; i < num_nlp_cnts_; i++)
   {
+    slack[static_cast<std::size_t>(i)] = current_column_index;
     const auto bounds_type = constraint_types_[static_cast<std::size_t>(i)];
     if (bounds_type == trajopt_ifopt::BoundsType::kEquality)
     {
@@ -363,6 +365,46 @@ void IfoptQPProblem::linearizeConstraints()
   // the cost) below the actual constraints
   for (Eigen::Index i = 0; i < num_qp_vars_; i++)
     tripletList.emplace_back(i + jac.rows(), i, 1);
+
+  // Append planes after the identity rows so the variable and slack bounds keep their offsets.
+  const Eigen::Index first = num_nlp_cnts_ + num_qp_vars_;
+  const auto x0 = nlp_->getVariableValues();
+  std::vector<double> upper;
+  Eigen::Index offset = 0;
+  for (const auto& component : nlp_->getConstraints().getComponents())
+  {
+    const auto* collision = dynamic_cast<const trajopt_ifopt::ContinuousCollisionConstraint*>(component.get());
+    for (Eigen::Index k = offset; k < offset + component->getRows(); ++k)
+      for (trajopt_ifopt::Jacobian::InnerIterator it(jac, k); it; ++it)
+      {
+        const bool prune = collision == nullptr && std::abs(it.value()) < kJacobianCutoff;
+        tripletList.emplace_back(k, it.col(), prune ? 0.0 : it.value());
+      }
+
+    if (collision != nullptr)
+    {
+      const auto bounds = collision->getBounds();
+      collision->visitContactPlanes(false, [&](Eigen::Index i, double error, const auto& normal) {
+        const auto& bound = bounds[static_cast<std::size_t>(i)];
+        if (bound.getType() != trajopt_ifopt::BoundsType::kUpperBound)
+          return;
+        const Eigen::Index row = first + static_cast<Eigen::Index>(upper.size());
+        for (Eigen::SparseVector<double>::InnerIterator it(normal); it; ++it)
+          tripletList.emplace_back(row, it.index(), it.value());
+        tripletList.emplace_back(row, slack[static_cast<std::size_t>(offset + i)], -1);
+        upper.push_back(bound.getUpper() - error + normal.dot(x0));
+      });
+    }
+    offset += component->getRows();
+  }
+  num_qp_cnts_ = first + static_cast<Eigen::Index>(upper.size());
+  bounds_lower_.resize(num_qp_cnts_);
+  bounds_upper_.resize(num_qp_cnts_);
+  for (Eigen::Index row = first; row < num_qp_cnts_; ++row)
+  {
+    bounds_lower_[row] = -double(INFINITY);
+    bounds_upper_[row] = upper[static_cast<std::size_t>(row - first)];
+  }
 
   // Insert the triplet list into the sparse matrix
   constraint_matrix_.resize(num_qp_cnts_, num_qp_vars_);
@@ -541,6 +583,25 @@ IfoptQPProblem::evaluateConvexConstraintViolations(const Eigen::Ref<const Eigen:
 
   Eigen::VectorXd violations(constraint_value.rows());
   trajopt_ifopt::calcBoundsViolations(violations, constraint_value, nlp_->getBoundsOnConstraints());
+  // Use the frozen QP rows even after setVariables() has replaced the contact data.
+  // Secondary planes follow NLP row order and share their row's single upper-bound slack.
+  const Eigen::Index first = num_nlp_cnts_ + num_qp_vars_;
+  const Eigen::Index count = num_qp_cnts_ - first;
+  if (count > 0)
+  {
+    const auto planes = constraint_matrix_.block(first, 0, count, num_nlp_vars_);
+    const Eigen::VectorXd residual = planes * var_vals.head(num_nlp_vars_) - bounds_upper_.tail(count);
+    Eigen::Index slack = num_nlp_vars_;
+    Eigen::Index j = 0;
+    for (Eigen::Index i = 0; i < num_nlp_cnts_ && j < count; ++i)
+    {
+      while (j < count && constraint_matrix_.coeff(first + j, slack) == -1)
+        violations[i] = std::max(violations[i], residual[j++]);
+      slack += constraint_types_[static_cast<std::size_t>(i)] == trajopt_ifopt::BoundsType::kEquality ? 2 : 1;
+    }
+    if (j != count)
+      throw std::logic_error("Collision plane lacks a matching upper-bound slack");
+  }
   // IfoptQPProblem applies no per-row constraint weights, in the QP or the merit, so both forms are equal.
   return { violations, std::move(violations) };
 }
