@@ -197,6 +197,25 @@ public:
   }
 };
 
+TEST_F(CollisionGradientFrameTest, DistinctSupportsUseTheWinningPart)  // NOLINT
+{
+  using tesseract::collision::CastSupportPoints;
+  // The backend split this single cast. The contact is halfway through its second quarter.
+  constexpr double a = 0.25;
+  constexpr double b = 0.5;
+  auto cr = makeContact(q0_, q1_, (a + b) / 2, ContinuousCollisionType::CCType_Between);
+  cr.cc_supports[0] = CastSupportPoints{ { 1, 0.5, 0 }, { 1, -0.5, 0 }, a, b };
+  cr.nearest_points_local[0] = Eigen::Vector3d::UnitX();
+
+  trajopt_common::GradientResults results;
+  trajopt_common::getGradient(results, q0_, q1_, cr, kMargin, kMarginBuffer, *manip_, 1);
+
+  const auto ja = referenceGradientAt(cr, lerp(q0_, q1_, a), cr.cc_supports[0]->start_local);
+  const auto jb = referenceGradientAt(cr, lerp(q0_, q1_, b), cr.cc_supports[0]->end_local);
+  expectMatches(scaled(results.gradients[0]), ((1 - a) * ja + (1 - b) * jb) / 2);
+  expectMatches(scaled(results.cc_gradients[0]), (a * ja + b * jb) / 2);
+}
+
 // A contact found in one cast of a subdivided segment moves with the link at both ends of that
 // cast, so each timestep's gradient blends the jacobians at the two cast ends, each rotated by its
 // own pose rather than by a pose the contact happens to carry

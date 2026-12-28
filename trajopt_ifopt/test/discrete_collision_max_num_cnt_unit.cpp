@@ -87,7 +87,10 @@ std::string createURDF(const std::string& plate, const std::array<double, NUM_PE
 }
 
 /** @brief The values of a DiscreteCollisionConstraint with max_num_cnt rows, with the plate at x = 0 */
-Eigen::VectorXd evaluate(const std::string& urdf, const std::string& contact_manager, int max_num_cnt)
+Eigen::VectorXd evaluate(const std::string& urdf,
+                         const std::string& contact_manager,
+                         int max_num_cnt,
+                         const trajopt_common::TrajOptCollisionConfig& config = { MARGIN, 1 })
 {
   auto env = std::make_shared<Environment>();
   if (!env->init(urdf, SRDF, std::make_shared<tesseract::common::GeneralResourceLocator>()))
@@ -102,7 +105,6 @@ Eigen::VectorXd evaluate(const std::string& urdf, const std::string& contact_man
       nodes.back()->addVar("position", { "x" }, Eigen::VectorXd::Zero(1), toBounds(manip->getLimits().joint_limits));
   auto variables = std::make_shared<NodesVariables>("joint_trajectory", std::move(nodes));
 
-  const trajopt_common::TrajOptCollisionConfig config(MARGIN, 1);
   auto evaluator = std::make_shared<SingleTimestepCollisionEvaluator>(manip, env, config);
   DiscreteCollisionConstraint constraint(evaluator, var, max_num_cnt);
   constraint.linkWithVariables(variables);
@@ -117,6 +119,16 @@ class DiscreteCollisionMaxNumCntUnit : public testing::TestWithParam<std::string
 public:
   void SetUp() override { tesseract::common::getLogger()->set_level(spdlog::level::err); }
 };
+
+TEST_P(DiscreteCollisionMaxNumCntUnit, InheritedZeroDoesNotDisplaceEnabledPair)  // NOLINT
+{
+  const auto& plate = PLATE_NAMES.back();
+  trajopt_common::TrajOptCollisionConfig config(MARGIN, 0);
+  config.collision_coeff_data.setCollisionCoeff(plate, "peg_0", 1.0);
+  const auto value = evaluate(createURDF(plate, PEG_DEPTHS), GetParam(), 1, config);
+  ASSERT_EQ(value.size(), 1);
+  EXPECT_NEAR(value(0), MARGIN + PEG_DEPTHS.front(), VALUE_TOL);
+}
 
 /**
  * @brief With more pairs in contact than rows, the rows hold the worst pairs, worst first.

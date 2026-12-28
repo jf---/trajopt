@@ -104,7 +104,7 @@ public:
   double getCollisionCoeff(const tesseract::common::LinkIdPair& pair) const;
 
   /**
-   * @brief Check if a pair has zero coefficient
+   * @brief Whether the effective coefficient, including the default, disables this pair
    * @return True if the pair has zero coefficient
    */
   bool hasZeroCoeff(const tesseract::common::LinkIdPair& pair) const;
@@ -116,7 +116,7 @@ public:
   const PairsCollisionCoeffData& getCollisionCoeffPairData() const;
 
   /**
-   * @brief Get the pairs with zero coeff
+   * @brief Enumerate only explicit zero overrides. Use hasZeroCoeff to include the default.
    * @return A set of LinkIdPairs with zero coeff
    */
   const std::unordered_set<tesseract::common::LinkIdPair>& getPairsWithZeroCoeff() const;
@@ -227,14 +227,22 @@ struct GradientResults
   /** @brief The error (margin + margin_buffer - dist_result.distance) */
   double error_with_buffer{ 0 };
 
+  /** Index within this link pair's ContactResultVector before grouping or ranking by shape. */
+  std::size_t contact_index{ 0 };
+
   /** Whether this contact contributes to the error at a free endpoint. */
   bool contributes(bool fixed0, bool fixed1) const
   {
     using Type = tesseract::collision::ContinuousCollisionType;
-    for (const auto& g : gradients)
-      if (g.has_gradient && ((!fixed0 && g.cc_type != Type::CCType_Time1) ||
-                             (!fixed1 && g.cc_type != Type::CCType_Time0)))
+    for (std::size_t i = 0; i < gradients.size(); ++i)
+    {
+      const auto& start = gradients[i];
+      const auto& end = cc_gradients[i];
+      if (!fixed0 && start.has_gradient && start.scale != 0 && (start.cc_type != Type::CCType_Time1 || !fixed1))
         return true;
+      if (!fixed1 && end.has_gradient && end.scale != 0 && end.cc_type != Type::CCType_Time0)
+        return true;
+    }
     return false;
   }
 

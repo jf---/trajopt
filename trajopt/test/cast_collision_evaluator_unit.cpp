@@ -2,15 +2,23 @@
 TRAJOPT_IGNORE_WARNINGS_PUSH
 #include <gtest/gtest.h>
 #include <Eigen/Core>
+#include <cmath>
 #include <filesystem>
+#include <memory>
 #include <string>
+#include <utility>
 TRAJOPT_IGNORE_WARNINGS_POP
 
 #include <tesseract/common/resource_locator.h>
 #include <tesseract/common/utils.h>
 #include <tesseract/collision/types.h>
 #include <tesseract/environment/environment.h>
+#include <tesseract/geometry/impl/convex_mesh.h>
 #include <tesseract/kinematics/joint_group.h>
+#include <tesseract/scene_graph/graph.h>
+#include <tesseract/scene_graph/joint.h>
+#include <tesseract/scene_graph/link.h>
+#include <tesseract/srdf/srdf_model.h>
 
 #include <trajopt/collision_terms.hpp>
 #include <trajopt_common/collision_types.h>
@@ -82,6 +90,72 @@ CcTypeCounts checkCcTypeInvariants(const ContactResultMap& contacts)
   }
   return counts;
 }
+
+// Zero-offset RotatingWitness from continuous_collision_evaluator_unit.cpp, through the legacy SCO expression.
+void checkLegacyRotatingWitness(int casts)
+{
+  namespace sg = tesseract::scene_graph;
+  using tesseract::common::JointId;
+  using tesseract::common::LinkId;
+  using tesseract::common::VectorVector3d;
+  const auto tetra = [](VectorVector3d points) {
+    auto faces = std::make_shared<Eigen::VectorXi>(16);
+    *faces << 3, 0, 2, 1, 3, 0, 1, 3, 3, 0, 3, 2, 3, 1, 2, 3;
+    auto shape = std::make_shared<sg::Collision>();
+    shape->geometry =
+        std::make_shared<tesseract::geometry::ConvexMesh>(std::make_shared<VectorVector3d>(std::move(points)), faces);
+    return shape;
+  };
+
+  sg::Link obstacle{ LinkId("obstacle") }, hub{ LinkId("hub") }, rotor{ LinkId("rotor") };
+  obstacle.collision.push_back(
+      tetra({ { 1.125, -0.25, 0 }, { 1.5, -0.375, -0.125 }, { 1.375, 0, -0.125 }, { 1.75, -0.25, 0.25 } }));
+  rotor.collision.push_back(tetra({ { 1, 0, 0 }, { 0.25, 0.125, -0.125 }, { 0.25, -0.25, -0.125 }, { 0, 0, 0.25 } }));
+  sg::Joint spin{ JointId("spin") }, mount{ JointId("mount") };
+  spin.type = sg::JointType::REVOLUTE;
+  spin.axis = Eigen::Vector3d::UnitZ();
+  spin.limits = std::make_shared<sg::JointLimits>(-2, 2, 1, 1, 1, 1);
+  spin.parent_link_id = obstacle.getId();
+  spin.child_link_id = hub.getId();
+  mount.type = sg::JointType::FIXED;
+  mount.parent_link_id = hub.getId();
+  mount.child_link_id = rotor.getId();
+  sg::SceneGraph graph("probe");
+  ASSERT_TRUE(graph.addLink(obstacle));
+  ASSERT_TRUE(graph.addLink(hub, spin));
+  ASSERT_TRUE(graph.addLink(rotor, mount));
+  auto srdf = std::make_shared<tesseract::srdf::SRDFModel>();
+  srdf->initString(graph,
+                   R"(<robot name="probe">
+    <contact_managers_plugin_config filename="package://trajopt_common/data/contact_manager_plugins.yaml"/>
+    </robot>)",
+                   tesseract::common::GeneralResourceLocator{});
+  auto env = std::make_shared<Environment>();
+  ASSERT_TRUE(env->init(graph, srdf));
+  ASSERT_TRUE(env->setActiveContinuousContactManager("BulletCastBVHManager"));
+  const auto group = env->getJointGroup("arm", { spin.getId() });
+  const trajopt_common::TrajOptCollisionConfig cfg(0.30, 1, {}, CollisionEvaluatorType::LVS_CONTINUOUS, 1.25);
+  const sco::Var start(std::make_shared<sco::VarRep>(0, "start", nullptr));
+  const sco::Var end(std::make_shared<sco::VarRep>(1, "end", nullptr));
+  CastCollisionEvaluator evaluator(
+      group, env, cfg, { start }, { end }, CollisionExpressionEvaluatorType::START_FREE_END_FREE);
+  const double q = casts * std::asin(0.5);
+  const DblVec x{ -q, q };
+  sco::AffExprVector rows;
+  DblVec margins, coeffs;
+  evaluator.CalcDistExpressions(x, rows, margins, coeffs);
+  ASSERT_EQ(rows.size(), 1U);
+  const auto& row = rows.front();
+  const auto equal = [](double a, double b) { return tesseract::common::almostEqualRelativeAndAbs(a, b); };
+  ASSERT_PRED2(equal, row.value(x), 1.125 - std::sqrt(3.0) / 2);
+
+  // The obstacle projects 1/4 along the chord from -pi/6 to pi/6.
+  EXPECT_PRED2(equal, row.value(DblVec{ 1, 0 }) - row.constant, -0.125 - 0.25 / casts);
+  EXPECT_PRED2(equal, row.value(DblVec{ 0, 1 }) - row.constant, -0.125 + 0.25 / casts);
+}
+
+TEST(LegacyRotatingWitness, SingleCastControl) { checkLegacyRotatingWitness(1); }
+TEST(LegacyRotatingWitness, InteriorCast) { checkLegacyRotatingWitness(3); }
 }  // namespace
 
 class CastCollisionEvaluatorTest : public testing::Test

@@ -14,6 +14,22 @@
 #include <tesseract/common/unit_test_utils.h>
 #include <tesseract/common/test_suite/name_id_testing.h>
 
+TEST(CollisionCoeffDataUnit, OnlyEffectiveZeroDisablesAPair)  // NOLINT
+{
+  trajopt_common::CollisionCoeffData data(0.0);
+  const tesseract::common::LinkIdPair pair{ "a", "b" };
+  EXPECT_TRUE(data.hasZeroCoeff(pair));
+  EXPECT_TRUE(data.getPairsWithZeroCoeff().empty());  // Only explicit overrides are enumerable.
+  data.setDefaultCollisionCoeff(1.0);
+  EXPECT_FALSE(data.hasZeroCoeff(pair));
+  data.setCollisionCoeff(pair, 0.0);
+  EXPECT_TRUE(data.hasZeroCoeff(pair));
+  data.setDefaultCollisionCoeff(0.0);
+  data.setCollisionCoeff(pair, std::numeric_limits<double>::epsilon());
+  EXPECT_FALSE(data.hasZeroCoeff(pair));
+  EXPECT_TRUE(data.getPairsWithZeroCoeff().empty());
+}
+
 TEST(CollisionCoeffDataUnit, CollidingPairsCoexist)  // NOLINT
 {
   const auto a = tesseract::common::NameIdTestAccess::create<tesseract::common::LinkId>(42, "collide_a");
@@ -97,6 +113,44 @@ shapePairKey(int shape_id0, int subshape_id0, int shape_id1, int subshape_id1, b
   return trajopt_common::getShapePairKey(makeContact(shape_id0, subshape_id0, shape_id1, subshape_id1, reversed));
 }
 }  // namespace
+
+TEST(CastContactUnit, ZeroEndpointWeightCannotOccupyARow)  // NOLINT
+{
+  using namespace tesseract::collision;
+  for (const bool fixed_start : { false, true })
+  {
+    auto root = makeContact(0, -1, 0, -1);
+    root.distance = 0;
+    root.cc_type[1] = ContinuousCollisionType::CCType_Between;
+    root.cc_time[1] = fixed_start ? 0.0 : 1.0;
+    auto movable = root;
+    movable.cc_time[1] = 0.5;
+    ContactResultVector contacts{ root, movable };
+    trajopt_common::removeInvalidContactResults(contacts, 0, 0, fixed_start, !fixed_start);
+    ASSERT_EQ(contacts.size(), 1U);
+    EXPECT_EQ(contacts.front().cc_time[1], 0.5);
+  }
+}
+
+TEST(ShapePairKeyUnit, DistinctLeavesUseLinearStorage)  // NOLINT
+{
+  tesseract::collision::ContactResultVector leaves;
+  constexpr int leaf_count = 64;
+  for (int i = 0; i < leaf_count; ++i)
+    leaves.push_back(makeContact(0, i, 0, -1));
+  std::vector<trajopt_common::GradientResultsSet> groups;
+  trajopt_common::appendGradientResultsSets(groups, { "link_a", "link_b" }, leaves, 1, true, [](auto&, const auto&) {});
+  ASSERT_EQ(groups.size(), leaves.size());
+  std::size_t reserved = 0;
+  for (const auto& group : groups)
+  {
+    reserved += group.results.capacity();
+    const auto& original = leaves.at(group.results.front().contact_index);
+    EXPECT_EQ(trajopt_common::getShapePairKey(original), group.shape_key);
+  }
+  // Allow geometric growth, but one leaf must not reserve space for all other leaves.
+  EXPECT_LE(reserved, 2 * leaves.size());
+}
 
 TEST(ShapePairKeyUnit, DistinguishesShapes)  // NOLINT
 {

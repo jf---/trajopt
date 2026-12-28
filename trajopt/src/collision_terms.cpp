@@ -190,6 +190,11 @@ void DebugPrintInfo(const tesseract::collision::ContactResult& res,
   std::printf("\n");
 }
 
+bool isCast(tesseract::collision::CollisionEvaluatorType type)
+{
+  using Type = tesseract::collision::CollisionEvaluatorType;
+  return type == Type::CONTINUOUS || type == Type::LVS_CONTINUOUS;
+}
 }  // namespace
 
 GradientResults CollisionEvaluator::GetGradient(const Eigen::VectorXd& dofvals,
@@ -262,6 +267,17 @@ GradientResults CollisionEvaluator::GetGradient(const Eigen::VectorXd& dofvals0,
                                                 bool isTimestep1)
 {
   GradientResults results(margin, coeff);
+  if (isCast(collision_check_config_.type))
+  {
+    const long count = trajopt_common::castCount(collision_check_config_, (dofvals1 - dofvals0).norm());
+    trajopt_common::GradientResults both;
+    trajopt_common::getGradient(both, dofvals0, dofvals1, contact_result, margin, margin_buffer_, *manip_, count);
+    auto& links = isTimestep1 ? both.cc_gradients : both.gradients;
+    for (std::size_t i = 0; i < links.size(); ++i)
+      results.gradients[i] = { links[i].has_gradient, std::move(links[i].gradient), links[i].scale };
+    return results;
+  }
+
   Eigen::VectorXd dofvalst = Eigen::VectorXd::Zero(dofvals0.size());
   for (std::size_t i = 0; i < 2; ++i)
   {
@@ -348,9 +364,13 @@ void CollisionEvaluator::CollisionsToDistanceExpressions(sco::AffExprVector& exp
 {
   const Eigen::VectorXd dofvals = sco::getVec(x, vars);
 
-  // All collision data is in world coordinate system. This provides the
-  // transform for converting data between world frame and manipulator
-  // frame.
+  // Even a fixed endpoint determines the states at the ends of the contact's cast.
+  const bool cast = isCast(collision_check_config_.type);
+  Eigen::VectorXd other;
+  if (cast)
+    other = sco::getVec(x, isTimestep1 ? vars0_ : vars1_);
+  const auto& q0 = isTimestep1 ? other : dofvals;
+  const auto& q1 = isTimestep1 ? dofvals : other;
 
   exprs.clear();
   exprs_margin.clear();
@@ -366,7 +386,8 @@ void CollisionEvaluator::CollisionsToDistanceExpressions(sco::AffExprVector& exp
     pair.assign(contact_result.link_ids[0], contact_result.link_ids[1]);
     const double margin = margin_data_.getCollisionMargin(pair);
     const double coeff = coeff_data_.getCollisionCoeff(pair);
-    GradientResults grad = GetGradient(dofvals, contact_result, margin, coeff, isTimestep1);
+    const auto grad = cast ? GetGradient(q0, q1, contact_result, margin, coeff, isTimestep1) :
+                             GetGradient(dofvals, contact_result, margin, coeff, isTimestep1);
     for (const auto& g : grad.gradients)
     {
       if (g.has_gradient)
@@ -921,8 +942,7 @@ CastCollisionEvaluator::CastCollisionEvaluator(const std::shared_ptr<const tesse
   : CollisionEvaluator(manip, std::move(env))
 {
   collision_check_config_ = collision_config.collision_check_config;
-  if (collision_check_config_.type != tesseract::collision::CollisionEvaluatorType::CONTINUOUS &&
-      collision_check_config_.type != tesseract::collision::CollisionEvaluatorType::LVS_CONTINUOUS)
+  if (!isCast(collision_check_config_.type))
   {
     throw std::runtime_error("CastCollisionEvaluator, should be configured with CONTINUOUS or LVS_CONTINUOUS");
   }
@@ -1025,13 +1045,13 @@ void CastCollisionEvaluator::CalcCollisions(const Eigen::Ref<const Eigen::Vector
 
     // Don't include contacts at the fixed state
     trajopt_common::removeInvalidContactResults(pair.second, margin, margin_buffer_, vars0_fixed_, vars1_fixed_);
+    trajopt_common::selectCastContacts(pair.second, collision_check_config_.contact_request.type);
   };
 
-  if (collision_check_config_.type == tesseract::collision::CollisionEvaluatorType::LVS_CONTINUOUS &&
-      dist > collision_check_config_.longest_valid_segment_length)
+  const long cast_count = trajopt_common::castCount(collision_check_config_, dist);
+  if (cast_count > 1)
   {
-    // Calculate the number state to interpolate
-    auto cnt = static_cast<long>(std::ceil(dist / collision_check_config_.longest_valid_segment_length)) + 1;
+    const long cnt = cast_count + 1;
 
     // Create interpolated trajectory between two states that satisfies the longest valid segment length.
     tesseract::common::TrajArray subtraj(cnt, dof_vals0.size());
@@ -1043,7 +1063,6 @@ void CastCollisionEvaluator::CalcCollisions(const Eigen::Ref<const Eigen::Vector
     tesseract::collision::ContactResultMap contacts{ dist_results };
     // n sub-states give n - 1 casts, so the cast marking the segment end is one below the count.
     // The count keeps the time normalisation: cast i spans [i * dt, (i + 1) * dt].
-    const tesseract::common::TrajArray::Index cast_count{ subtraj.rows() - 1 };
     const tesseract::common::TrajArray::Index last_cast_idx{ cast_count - 1 };
     const double dt = 1.0 / double(cast_count);
     for (int i = 0; i < subtraj.rows() - 1; ++i)
@@ -1053,7 +1072,10 @@ void CastCollisionEvaluator::CalcCollisions(const Eigen::Ref<const Eigen::Vector
 
       contact_manager_->setCollisionObjectsTransform(manip_active_link_ids_, transforms_cache0_, transforms_cache1_);
 
-      contact_manager_->contactTest(contacts, collision_check_config_.contact_request);
+      contact_manager_->contactTest(
+          contacts,
+          trajopt_common::castRequest(collision_check_config_.contact_request,
+                                      (i == 0 && vars0_fixed_) || (i == last_cast_idx && vars1_fixed_)));
 
       if (!contacts.empty())
       {
@@ -1070,7 +1092,9 @@ void CastCollisionEvaluator::CalcCollisions(const Eigen::Ref<const Eigen::Vector
 
     contact_manager_->setCollisionObjectsTransform(manip_active_link_ids_, transforms_cache0_, transforms_cache1_);
 
-    contact_manager_->contactTest(dist_results, collision_check_config_.contact_request);
+    contact_manager_->contactTest(
+        dist_results,
+        trajopt_common::castRequest(collision_check_config_.contact_request, vars0_fixed_ || vars1_fixed_));
 
     dist_results.filter(filter);
   }

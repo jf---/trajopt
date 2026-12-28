@@ -186,8 +186,11 @@ public:
         end = static_cast<double>(*cast + 1) / static_cast<double>(cast_count);
       }
       const Eigen::Vector3d signed_normal = ((i == 0) ? -1.0 : 1.0) * cr.normal;
-      const auto [link_d0, link_d1] = intervalDerivatives(
-          *manip_, cr.link_ids[i], cr.nearest_points_local[i], signed_normal, q0_, q1_, start, end, cr.cc_time[i]);
+      // The tip sphere is centred at the link origin. Its radius along a
+      // fixed normal is constant, even when the link rotates during a cast.
+      const Eigen::Vector3d point = cast_count > 0 ? Eigen::Vector3d::Zero() : cr.nearest_points_local[i];
+      const auto [link_d0, link_d1] =
+          intervalDerivatives(*manip_, cr.link_ids[i], point, signed_normal, q0_, q1_, start, end, cr.cc_time[i]);
       d0 += link_d0;
       d1 += link_d1;
     }

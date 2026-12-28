@@ -25,10 +25,14 @@
 
 #include <trajopt_common/macros.h>
 TRAJOPT_IGNORE_WARNINGS_PUSH
-#include <trajopt_common/collision_types.h>
+#include <algorithm>
 #include <cassert>
-#include <map>
+#include <cmath>
+#include <limits>
 #include <stdexcept>
+#include <tesseract/kinematics/joint_group.h>
+#include <trajopt_common/collision_types.h>
+#include <trajopt_common/collision_utils.h>
 TRAJOPT_IGNORE_WARNINGS_POP
 
 #include <trajopt_ifopt/constraints/collision/continuous_collision_numerical_constraint.h>
@@ -148,46 +152,91 @@ Jacobian ContinuousCollisionNumericalConstraint::getJacobian() const
   if (collision_data_->gradient_results_sets.empty())
     return jac;
 
-  const double margin_buffer = collision_evaluator_->getCollisionMarginBuffer();
-
-  // Calculate collisions
-  const Eigen::VectorXd joint_vals0 = position_vars_[0]->value();
-  const Eigen::VectorXd joint_vals1 = position_vars_[1]->value();
-
-  trajopt_common::CollisionCacheData collision_data_delta;
-  const std::size_t cnt = std::min(bounds_.size(), collision_data_->gradient_results_sets.size());
-  const double delta = 1e-8;
-  for (std::size_t p = 0; p < 2; p++)
+  using Type = tesseract::collision::ContinuousCollisionType;
+  const auto& manip = collision_evaluator_->getJointGroup();
+  const auto& q0 = position_vars_[0]->value();
+  const auto& q1 = position_vars_[1]->value();
+  const auto col0 = position_vars_[0]->getIndex();
+  const auto col1 = position_vars_[1]->getIndex();
+  const long casts = collision_evaluator_->getCastCount(q0, q1);
+  tesseract::common::LinkIdTransformMap poses;
+  const auto& groups = collision_data_->gradient_results_sets;
+  for (std::size_t i = 0; i < std::min(bounds_.size(), groups.size()); ++i)
   {
-    if (p == 0 ? vars0_fixed_ : vars1_fixed_)
+    const auto row = static_cast<Eigen::Index>(i);
+    const auto& group = groups[i];
+    const auto* best = group.getMaxErrorResult(vars0_fixed_, vars1_fixed_);
+    if (best == nullptr)
       continue;
-    Eigen::VectorXd jv = position_vars_[p]->value();
-    for (int j = 0; j < n_dof_; j++)
-    {
-      jv(j) += delta;
-      if (p == 0)
-        collision_evaluator_->calcCollisionData(
-            collision_data_delta, jv, joint_vals1, vars0_fixed_, vars1_fixed_, bounds_.size());
-      else
-        collision_evaluator_->calcCollisionData(
-            collision_data_delta, joint_vals0, jv, vars0_fixed_, vars1_fixed_, bounds_.size());
 
-      // Match the same shape group even if a perturbation reorders the worst pairs.
-      using Key = std::pair<tesseract::common::LinkIdPair, trajopt_common::ShapePairKey>;
-      std::map<Key, double> by_pair;
-      const auto error = [this, margin_buffer](const trajopt_common::GradientResultsSet& row) {
-        return detail::collisionError(row, vars0_fixed_, vars1_fixed_, margin_buffer);
+    // All columns differentiate the same contact on the same subdivision.
+    const auto& c = collision_data_->contact_results_map.at(group.key).at(best->contact_index);
+    if (trajopt_common::getShapePairKey(c) != group.shape_key)
+      throw std::logic_error("Continuous collision witness does not match the selected shape pair");
+    for (std::size_t k = 0; k < 2; ++k)
+    {
+      const auto type = c.cc_type[k];
+      const bool use0 = !vars0_fixed_ && best->gradients[k].has_gradient && type != Type::CCType_Time1;
+      const bool use1 = !vars1_fixed_ && best->cc_gradients[k].has_gradient && type != Type::CCType_Time0;
+      if (!use0 && !use1)
+        continue;
+
+      // Differentiate the carried point once per interval end. A shared column
+      // moves both endpoints, so its interpolation weights add before differencing.
+      auto add = [&](double s, double w0, double w1, bool on_link, Eigen::Vector3d local) {
+        if (!use0)
+          w0 = 0;
+        if (!use1)
+          w1 = 0;
+        if (col0 == col1)
+        {
+          w0 += w1;
+          w1 = 0;
+        }
+        if (w0 == 0 && w1 == 0)
+          return;
+
+        Eigen::VectorXd q = trajopt_common::intervalState(c, k, q0, q1, s);
+        auto pose = [&]() -> const Eigen::Isometry3d& {
+          manip.calcFwdKin(poses, q);
+          return poses.at(c.link_ids[k]);
+        };
+        if (on_link)
+          local = pose().inverse() * c.nearest_points[k];
+
+        // Balance central-difference truncation O(h²) and subtraction error O(eps/h).
+        // Scale each coordinate in its own joint units (rad or m).
+        const double relative_step = std::cbrt(std::numeric_limits<double>::epsilon());
+        for (Eigen::Index j = 0; j < n_dof_; ++j)
+        {
+          const double x = q[j];
+          const double h = relative_step * std::max(1.0, std::abs(x));
+          q[j] = x + h;
+          const Eigen::Vector3d plus = pose() * local;
+          q[j] = x - h;
+          const Eigen::Vector3d minus = pose() * local;
+          q[j] = x;
+          const double slope = (k == 0 ? 1 : -1) * c.normal.dot(plus - minus) / ((x + h) - (x - h));
+          if (w0 != 0)
+            jac.coeffRef(row, col0 + j) += w0 * slope;
+          if (w1 != 0)
+            jac.coeffRef(row, col1 + j) += w1 * slope;
+        }
       };
-      for (const auto& row : collision_data_delta.gradient_results_sets)
-        by_pair.emplace(Key{ row.key, row.shape_key }, error(row));
-      for (std::size_t i = 0; i < cnt; ++i)
+
+      const double t = c.cc_time[k];
+      if (t < 0)
       {
-        const auto& baseline = collision_data_->gradient_results_sets[i];
-        const auto match = by_pair.find({ baseline.key, baseline.shape_key });
-        const double value = match == by_pair.end() ? -margin_buffer : match->second;
-        jac.coeffRef(static_cast<int>(i), position_vars_[p]->getIndex() + j) = (value - error(baseline)) / delta;
+        // Untimed links use the start pose for both blocks, as in getGradient.
+        add(0, 1, 1, false, c.nearest_points_local[k]);
+        continue;
       }
-      jv = position_vars_[p]->value();
+      const auto interval = trajopt_common::contactInterval(c, k, casts);
+      const auto w = trajopt_common::intervalWeights(t, interval);
+      const auto& supports = c.cc_supports[k];
+      const auto& local = c.nearest_points_local[k];
+      add(interval.start, w.start_a, w.end_a, w.start_at_contact, supports ? supports->start_local : local);
+      add(interval.end, w.start_b, w.end_b, w.end_at_contact, supports ? supports->end_local : local);
     }
   }
   return jac;

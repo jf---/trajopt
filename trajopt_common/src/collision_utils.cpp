@@ -82,39 +82,47 @@ void removeInvalidContactResults(tesseract::collision::ContactResultVector& cont
 {
   auto end =
       std::remove_if(contact_results.begin(), contact_results.end(), [=](const tesseract::collision::ContactResult& r) {
-        /** @todo Is this correct? (Levi)*/
-        if ((r.distance > (margin + margin_buffer)))
+        if (r.distance > margin + margin_buffer)
           return true;
-
         if (!var0_fixed && !var1_fixed)
           return false;
 
-        if (var0_fixed)
+        // A Between contact can still land exactly on an endpoint. Only an
+        // actual nonzero weight on a free endpoint can change this distance.
+        using Type = tesseract::collision::ContinuousCollisionType;
+        for (std::size_t link = 0; link < r.cc_type.size(); ++link)
         {
-          if (r.cc_type[0] != tesseract::collision::ContinuousCollisionType::CCType_None &&
-              r.cc_type[0] != tesseract::collision::ContinuousCollisionType::CCType_Time0)
+          const auto type = r.cc_type[link];
+          if (type == Type::CCType_None)
+            continue;
+          if (!var0_fixed && type != Type::CCType_Time1 && !(type == Type::CCType_Between && r.cc_time[link] == 1))
             return false;
-
-          if (r.cc_type[1] != tesseract::collision::ContinuousCollisionType::CCType_None &&
-              r.cc_type[1] != tesseract::collision::ContinuousCollisionType::CCType_Time0)
+          if (!var1_fixed && type != Type::CCType_Time0 && !(type == Type::CCType_Between && r.cc_time[link] == 0))
             return false;
         }
-
-        if (var1_fixed)
-        {
-          if (r.cc_type[0] != tesseract::collision::ContinuousCollisionType::CCType_None &&
-              r.cc_type[0] != tesseract::collision::ContinuousCollisionType::CCType_Time1)
-            return false;
-
-          if (r.cc_type[1] != tesseract::collision::ContinuousCollisionType::CCType_None &&
-              r.cc_type[1] != tesseract::collision::ContinuousCollisionType::CCType_Time1)
-            return false;
-        }
-
         return true;
       });
 
   contact_results.erase(end, contact_results.end());
+}
+
+tesseract::collision::ContactRequest castRequest(tesseract::collision::ContactRequest request, bool has_fixed_endpoint)
+{
+  using Type = tesseract::collision::ContactTestType;
+  if (has_fixed_endpoint && request.type == Type::CLOSEST)
+    request.type = Type::ALL;
+  return request;
+}
+
+void selectCastContacts(tesseract::collision::ContactResultVector& contacts, tesseract::collision::ContactTestType type)
+{
+  if (type != tesseract::collision::ContactTestType::CLOSEST || contacts.size() < 2)
+    return;
+  auto closest = std::min_element(
+      contacts.begin(), contacts.end(), [](const auto& a, const auto& b) { return a.distance < b.distance; });
+  if (closest != contacts.begin())
+    contacts.front() = std::move(*closest);
+  contacts.resize(1);
 }
 
 long subdivisionCount(double segment_length, double longest_valid_segment_length)
@@ -154,6 +162,24 @@ ContactInterval contactInterval(double cc_time, long cast_count)
   const auto count = static_cast<double>(cast_count);
   const long index = std::clamp(static_cast<long>(std::floor(std::clamp(cc_time, 0.0, 1.0) * count)), 0L, cast_count - 1);
   return { static_cast<double>(index) / count, static_cast<double>(index + 1) / count };
+}
+
+ContactInterval contactInterval(const tesseract::collision::ContactResult& contact, std::size_t link, long cast_count)
+{
+  using Type = tesseract::collision::ContinuousCollisionType;
+  const auto type = contact.cc_type.at(link);
+  const double time = contact.cc_time[link];
+  if (type == Type::CCType_Time0 || type == Type::CCType_Time1)
+    return contactInterval(time, 0);
+  if (const auto& pair = contact.cc_supports[link])
+  {
+    if (!(0.0 <= pair->start_time && pair->start_time < pair->end_time && pair->end_time <= 1.0 &&
+          pair->start_time <= time && time <= pair->end_time) ||
+        !pair->start_local.allFinite() || !pair->end_local.allFinite())
+      throw std::invalid_argument("Invalid cast support interval or local point");
+    return { pair->start_time, pair->end_time };
+  }
+  return contactInterval(time, cast_count);
 }
 
 IntervalWeights intervalWeights(double cc_time, const ContactInterval& interval)
@@ -204,7 +230,8 @@ Eigen::MatrixXd contactJacobian(const tesseract::kinematics::JointGroup& manip,
                                 const Eigen::Isometry3d& link_transform,
                                 const tesseract::collision::ContactResult& contact_result,
                                 std::size_t i,
-                                bool on_link)
+                                bool on_link,
+                                const Eigen::Vector3d& local_point)
 {
   /** @todo update calcJacobian to have out param overload */
   Eigen::MatrixXd jac = manip.calcJacobian(dofvals, contact_result.link_ids[i]);
@@ -216,7 +243,7 @@ Eigen::MatrixXd contactJacobian(const tesseract::kinematics::JointGroup& manip,
   if (on_link)
     offset = contact_result.nearest_points[i] - link_transform.translation();
   else
-    offset = link_transform.linear() * contact_result.nearest_points_local[i];
+    offset = link_transform.linear() * local_point;
 
   tesseract::common::jacobianChangeRefPoint(jac, offset);
   return jac.topRows(3);
@@ -270,11 +297,12 @@ void calcGradient(GradientResults& results,
                   const tesseract::collision::ContactResult& contact_result,
                   const tesseract::kinematics::JointGroup& manip)
 {
-  setLinkGradient(results.gradients[i],
-                  contactJacobian(manip, dofvals, link_transform, contact_result, i, false),
-                  1 - contact_result.cc_time[i],
-                  contact_result,
-                  i);
+  setLinkGradient(
+      results.gradients[i],
+      contactJacobian(manip, dofvals, link_transform, contact_result, i, false, contact_result.nearest_points_local[i]),
+      1 - contact_result.cc_time[i],
+      contact_result,
+      i);
 
   // #ifndef NDEBUG // This is good for checking discrete evaluators
   //   Eigen::Isometry3d test_link_transform = manip->calcFwdKin(dofvals, it->link_name);
@@ -339,18 +367,20 @@ void getGradient(GradientResults& results,
     const bool pinned = cc_type == tesseract::collision::ContinuousCollisionType::CCType_Time0 ||
                         cc_type == tesseract::collision::ContinuousCollisionType::CCType_Time1;
     const double cc_time = contact_result.cc_time[i];
-    auto jacobianAt = [&](double s, bool on_link) {
+    const auto& supports = contact_result.cc_supports[i];
+    const auto& local = contact_result.nearest_points_local[i];
+    auto jacobianAt = [&](double s, bool on_link, const Eigen::Vector3d& point) {
       const Eigen::VectorXd dofvals = intervalState(contact_result, i, dofvals0, dofvals1, s);
       manip.calcFwdKin(link_transforms, dofvals);
       return contactJacobian(
-          manip, dofvals, link_transforms.at(contact_result.link_ids[i]), contact_result, i, on_link);
+          manip, dofvals, link_transforms.at(contact_result.link_ids[i]), contact_result, i, on_link, point);
     };
 
     // A link the check gave no interval is linearised at the segment start for both halves rather than extrapolated
     // outside the segment: both halves come from one state, so there is no separate endpoint per timestep.
     if (!pinned && cc_time < 0.0)
     {
-      Eigen::MatrixXd jacobian = jacobianAt(0.0, false);
+      Eigen::MatrixXd jacobian = jacobianAt(0.0, false, local);
       setLinkGradient(results.gradients[i], jacobian, 1 - cc_time, contact_result, i);
       setLinkGradient(results.cc_gradients[i], std::move(jacobian), cc_time, contact_result, i);
       continue;
@@ -359,8 +389,7 @@ void getGradient(GradientResults& results,
     // The link's contact point moves with it at both ends of the interval it was found in, so each timestep's gradient
     // blends the contact jacobians at those two states. A link pinned to a segment endpoint is a point in time there,
     // weighted by its own time.
-    const ContactInterval interval =
-        pinned ? ContactInterval{ cc_time, cc_time } : contactInterval(cc_time, cast_count);
+    const ContactInterval interval = contactInterval(contact_result, i, cast_count);
     const IntervalWeights w = intervalWeights(cc_time, interval);
 
     // An end neither timestep weights is not evaluated, except that a timestep weighting neither end takes the
@@ -368,9 +397,9 @@ void getGradient(GradientResults& results,
     Eigen::MatrixXd at_start;
     Eigen::MatrixXd at_end;
     if (w.start_a > 0.0 || w.end_a > 0.0 || w.start_b == 0.0 || w.end_b == 0.0)
-      at_start = jacobianAt(interval.start, w.start_at_contact);
+      at_start = jacobianAt(interval.start, w.start_at_contact, supports ? supports->start_local : local);
     if (w.start_b > 0.0 || w.end_b > 0.0)
-      at_end = jacobianAt(interval.end, w.end_at_contact);
+      at_end = jacobianAt(interval.end, w.end_at_contact, supports ? supports->end_local : local);
 
     setLinkGradient(results.gradients[i],
                     blendIntervalEnds(at_start, w.start_a, at_end, w.start_b),

@@ -301,67 +301,24 @@ Jacobian ContinuousCollisionConstraintD::getJacobian() const
       result.clear();
       trajopt_common::getGradient(
           result, jp0, jp1, contact_results, 0, 0, collision_evaluator_->getJointGroup(), cast_count);
-      jac.startVec(i);
       assert(result.gradients[0].has_gradient || result.gradients[1].has_gradient ||
              result.cc_gradients[0].has_gradient || result.cc_gradients[1].has_gradient);
 
+      using Type = tesseract::collision::ContinuousCollisionType;
+      auto add = [&](const auto& links, Eigen::Index offset, Type excluded) {
+        for (const auto& g : links)
+          if (g.has_gradient && g.cc_type != excluded)
+            for (Eigen::Index j = 0; j < n_dof_; ++j)
+              jac.coeffRef(i, offset + j) -= g.scale * g.gradient[j];
+      };
       if (!vars0_fixed_)
-      {
-        const Eigen::Index offset = position_vars_[0]->getIndex();
-        if (result.gradients[0].has_gradient && result.gradients[1].has_gradient)
-        {
-          const auto& lgr0 = result.gradients[0];
-          const auto& lgr1 = result.gradients[1];
-
-          for (int j = 0; j < n_dof_; j++)
-            jac.insertBack(i, offset + j) = -1.0 * ((lgr0.scale * lgr0.gradient[j]) + (lgr1.scale * lgr1.gradient[j]));
-        }
-        else if (result.gradients[0].has_gradient)
-        {
-          const auto& lgr = result.gradients[0];
-
-          for (int j = 0; j < n_dof_; j++)
-            jac.insertBack(i, offset + j) = -1.0 * lgr.scale * lgr.gradient[j];
-        }
-        else if (result.gradients[1].has_gradient)
-        {
-          const auto& lgr = result.gradients[1];
-
-          for (int j = 0; j < n_dof_; j++)
-            jac.insertBack(i, offset + j) = -1.0 * lgr.scale * lgr.gradient[j];
-        }
-      }
-
+        add(result.gradients, position_vars_[0]->getIndex(), Type::CCType_Time1);
       if (!vars1_fixed_)
-      {
-        const Eigen::Index offset = position_vars_[1]->getIndex();
-        if (result.cc_gradients[0].has_gradient && result.cc_gradients[1].has_gradient)
-        {
-          const auto& lgr0 = result.cc_gradients[0];
-          const auto& lgr1 = result.cc_gradients[1];
-
-          for (int j = 0; j < n_dof_; j++)
-            jac.insertBack(i, offset + j) = -1.0 * ((lgr0.scale * lgr0.gradient[j]) + (lgr1.scale * lgr1.gradient[j]));
-        }
-        else if (result.cc_gradients[0].has_gradient)
-        {
-          const auto& lgr = result.cc_gradients[0];
-
-          for (int j = 0; j < n_dof_; j++)
-            jac.insertBack(i, offset + j) = -1.0 * lgr.scale * lgr.gradient[j];
-        }
-        else if (result.cc_gradients[1].has_gradient)
-        {
-          const auto& lgr = result.cc_gradients[1];
-
-          for (int j = 0; j < n_dof_; j++)
-            jac.insertBack(i, offset + j) = -1.0 * lgr.scale * lgr.gradient[j];
-        }
-      }
+        add(result.cc_gradients, position_vars_[1]->getIndex(), Type::CCType_Time0);
       ++i;
     }
   }
-  jac.finalize();
+  jac.makeCompressed();
   assert(rows_ == i);
   return jac;
 }

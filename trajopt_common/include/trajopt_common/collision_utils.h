@@ -84,11 +84,12 @@ void appendGradientResultsSets(std::vector<GradientResultsSet>& sets,
       grs.shape_key = shape_key;
       grs.coeff = coeff;
       grs.is_continuous = is_continuous;
-      grs.results.reserve(contacts.size());
+      // Each leaf can be its own shape pair. Grow only with contacts in this group.
     }
 
     GradientResults grad;
     calc_gradient(grad, contact);
+    grad.contact_index = static_cast<std::size_t>(&contact - contacts.data());
     grs.add(std::move(grad));
   }
 
@@ -110,6 +111,13 @@ void removeInvalidContactResults(tesseract::collision::ContactResultVector& cont
                                  double margin_buffer,
                                  bool var0_fixed,
                                  bool var1_fixed);
+
+/** A fixed endpoint can hide the closest movable feature of the same pair. */
+tesseract::collision::ContactRequest castRequest(tesseract::collision::ContactRequest request, bool has_fixed_endpoint);
+
+/** Apply CLOSEST after fixed-endpoint filtering, once per pair and cast. */
+void selectCastContacts(tesseract::collision::ContactResultVector& contacts,
+                        tesseract::collision::ContactTestType type);
 
 /** @brief The part of a segment a contact was found in, as fractions of the segment from its start */
 struct ContactInterval
@@ -164,6 +172,9 @@ long castCount(const tesseract::collision::CollisionCheckConfig& config, double 
  * casts may be placed in either; both give the same gradient, the contact then sitting at the state they share.
  */
 ContactInterval contactInterval(double cc_time, long cast_count);
+
+/** Use the actual support interval when the manager subdivided the cast. */
+ContactInterval contactInterval(const tesseract::collision::ContactResult& contact, std::size_t link, long cast_count);
 
 /**
  * @brief Split one link's gradient between the ends of its contact interval

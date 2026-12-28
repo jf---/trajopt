@@ -167,6 +167,51 @@ void checkRotatingWitness(int casts, double offset)
   EXPECT_PRED2(equal, g1.scale * g1.gradient[0], -0.125 + 0.25 / casts);
 }
 
+// The plate starts 10 mm inside the left stop and ends 5 mm inside the right stop.
+// Both stops belong to one link, so a closest-only query can hide the movable contact.
+TEST(ClosestCast, ClosestIsSelectedAmongMovableContacts)  // NOLINT
+{
+  const std::string urdf =
+      R"(<robot name="stops" xmlns:tesseract="http://ros.org/wiki/tesseract" tesseract:make_convex="false">
+    <link name="stops">
+      <collision><origin xyz="-0.09 0 0"/><geometry><box size="0.1 1 1"/></geometry></collision>
+      <collision><origin xyz="0.295 0 0"/><geometry><box size="0.1 1 1"/></geometry></collision>
+    </link>
+    <link name="plate"><collision><geometry><box size="0.1 0.1 0.1"/></geometry></collision></link>
+    <joint name="x" type="prismatic"><parent link="stops"/><child link="plate"/>
+      <axis xyz="1 0 0"/><limit effort="1" velocity="1" lower="-1" upper="1"/></joint>
+  </robot>)";
+  const std::string srdf = R"(<robot name="stops">
+    <contact_managers_plugin_config filename="package://trajopt_common/data/contact_manager_plugins.yaml"/>
+  </robot>)";
+  auto env = std::make_shared<Environment>();
+  ASSERT_TRUE(env->init(urdf, srdf, std::make_shared<tesseract::common::GeneralResourceLocator>()));
+  ASSERT_TRUE(env->setActiveContinuousContactManager("BulletCastBVHManager"));
+  const auto group = env->getJointGroup("arm", { "x" });
+  trajopt_common::TrajOptCollisionConfig cfg(0.01, 1);
+  cfg.collision_check_config.type = CollisionEvaluatorType::CONTINUOUS;
+  cfg.collision_check_config.contact_request.type = ContactTestType::CLOSEST;
+  LVSContinuousCollisionEvaluator evaluator(group, env, cfg);
+
+  const Eigen::VectorXd left = Eigen::VectorXd::Zero(1);
+  const Eigen::VectorXd right = Eigen::VectorXd::Constant(1, 0.2);
+  trajopt_common::CollisionCacheData data;
+  for (const bool reverse : { false, true })
+  {
+    for (const bool fix_left : { false, true })
+    {
+      evaluator.calcCollisionData(
+          data, reverse ? right : left, reverse ? left : right, !reverse && fix_left, reverse && fix_left, 1);
+      ASSERT_EQ(data.contact_results_map.count(), 1);
+      const auto& contact = data.contact_results_map.begin()->second.front();
+      // One tenth of the separation of the two penetration depths, in metres.
+      constexpr double depth_tolerance = (0.010 - 0.005) / 10;
+      EXPECT_NEAR(contact.distance, fix_left ? -0.005 : -0.010, depth_tolerance);
+      ASSERT_EQ(data.gradient_results_sets.size(), 1U);
+    }
+  }
+}
+
 TEST(RotatingWitness, SingleCastControl) { checkRotatingWitness(1, 0); }
 TEST(RotatingWitness, SingleCastShiftedFrame) { checkRotatingWitness(1, 0.5); }
 TEST(RotatingWitness, InteriorCast) { checkRotatingWitness(3, 0); }

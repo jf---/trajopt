@@ -187,6 +187,11 @@ TEST_F(ContinuousCollisionGradientTest, RequiresEvaluatorAndBothEndpointVariable
   }
 }
 
+// For a metre-scale witness the central difference loses a few units of
+// roundoff per position, divided by the perturbation in joint units.
+const double slope_roundoff =
+    8 * std::numeric_limits<double>::epsilon() / std::cbrt(std::numeric_limits<double>::epsilon());
+
 TEST_F(ContinuousCollisionGradientTest, MaximumUsesOneContactForBothBlocks)  // NOLINT
 {
   const auto group = env->getJointGroup("manipulator");
@@ -214,13 +219,14 @@ TEST_F(ContinuousCollisionGradientTest, MaximumUsesOneContactForBothBlocks)  // 
     const auto jac = c.getJacobian();
     EXPECT_DOUBLE_EQ(jac.coeff(0, a->getIndex() + 1), dy0);
     EXPECT_DOUBLE_EQ(jac.coeff(0, b->getIndex() + 1), dy1);
+    ContinuousCollisionNumericalConstraint numerical(evaluator, pair, fixed0, fixed1);
+    numerical.linkWithVariables(vars);
+    numerical.update();
+    EXPECT_DOUBLE_EQ(numerical.getValues()[0], value);
+    const auto num = numerical.getJacobian();
     if (fixed0 || fixed1)
-    {
-      ContinuousCollisionNumericalConstraint numerical(evaluator, pair, fixed0, fixed1, 1);
-      numerical.linkWithVariables(vars);
-      numerical.update();
-      EXPECT_EQ(numerical.getJacobian().coeff(0, (fixed0 ? a : b)->getIndex() + 1), 0);
-    }
+      EXPECT_EQ(num.coeff(0, (fixed0 ? a : b)->getIndex() + 1), 0);
+    EXPECT_TRUE(num.toDense().isApprox(jac.toDense(), slope_roundoff));
   };
   check(1.8125, 1.9375, false, false, 0.1875, -1, 0);
   check(1.9375, 1.8125, false, false, 0.1875, 0, -1);
@@ -228,6 +234,67 @@ TEST_F(ContinuousCollisionGradientTest, MaximumUsesOneContactForBothBlocks)  // 
   check(1.8125, 1.9375, true, false, 0.125, 0, -0.5);
   check(1.9375, 1.8125, false, true, 0.125, -0.5, 0);
   check(1.8125, 1.875, false, true, 0.1875, -1, 0);  // one eligible contact
+
+  // A forward step of 1e-8 adds a midpoint only for the second length.
+  for (double length : { 0.12500002, 0.125000005 })
+  {
+    SCOPED_TRACE(length);
+    config.collision_check_config.longest_valid_segment_length = length;
+    evaluator = std::make_shared<LVSDiscreteCollisionEvaluator>(group, env, config);
+    check(1.8125, 1.9375, true, false, 0.0625, 0, -1);
+  }
+}
+
+TEST_F(ContinuousCollisionGradientTest, SharedAndReversedEndpointColumns)  // NOLINT
+{
+  const auto group = env->getJointGroup("manipulator");
+  const auto names = toNames(group->getJointIds());
+  const auto bounds = toBounds(group->getLimits().joint_limits);
+  TrajOptCollisionConfig config(0.25, 20);
+  config.collision_check_config.type = CollisionEvaluatorType::LVS_DISCRETE;
+  config.collision_check_config.longest_valid_segment_length = 0.09375;
+  auto evaluator = std::make_shared<LVSDiscreteCollisionEvaluator>(group, env, config);
+  std::vector<std::unique_ptr<Node>> nodes;
+  nodes.push_back(std::make_unique<Node>("a"));
+  auto a = nodes.back()->addVar("position", names, Eigen::Vector2d(0, 1.8125), bounds);
+  nodes.push_back(std::make_unique<Node>("b"));
+  auto b = nodes.back()->addVar("position", names, Eigen::Vector2d(0, 1.9375), bounds);
+  auto vars = std::make_shared<NodesVariables>("path", std::move(nodes));
+
+  using Pair = std::array<std::shared_ptr<const Var>, 2>;
+  for (const auto& pair : { Pair{ a, b }, Pair{ a, a }, Pair{ b, a } })
+  {
+    SCOPED_TRACE(pair[0]->getIndex());
+    SCOPED_TRACE(pair[1]->getIndex());
+    const bool shared = pair[0] == pair[1];
+    ContinuousCollisionNumericalConstraint numerical(evaluator, pair, false, false, 2, true);
+    numerical.linkWithVariables(vars);
+    numerical.update();
+    const auto num = numerical.getJacobian();
+    EXPECT_EQ(num.nonZeros(), shared ? 4 : 8);
+    EXPECT_NEAR(num.coeff(0, a->getIndex() + 1), -1, slope_roundoff);
+    EXPECT_EQ(num.coeff(0, b->getIndex() + 1), 0);
+    EXPECT_TRUE(num.toDense().row(1).isZero(0));
+
+    ContinuousCollisionConstraintD dynamic(evaluator, pair, false, false);
+    dynamic.linkWithVariables(vars);
+    ASSERT_EQ(dynamic.update(), shared ? 2 : 3);
+    const auto jac = dynamic.getJacobian();
+    const auto values = dynamic.getValues();
+    for (Eigen::Index i = 0; i < jac.rows(); ++i)
+    {
+      Eigen::Index previous = -1;
+      for (Jacobian::InnerIterator it(jac, i); it; ++it)
+      {
+        EXPECT_GT(it.col(), previous);
+        previous = it.col();
+      }
+      // Each sample's error is 1/16 + (weight of a) / 8, including when both ends are a.
+      const double weight = (values[i] - 0.0625) / 0.125;
+      EXPECT_DOUBLE_EQ(jac.coeff(i, a->getIndex() + 1), -weight);
+      EXPECT_DOUBLE_EQ(jac.coeff(i, b->getIndex() + 1), weight - 1);
+    }
+  }
 }
 
 TEST_F(ContinuousCollisionGradientTest, AdditionalSamplesCannotDuplicateMerit)  // NOLINT
@@ -261,10 +328,34 @@ TEST_F(ContinuousCollisionGradientTest, AdditionalSamplesCannotDuplicateMerit)  
     EXPECT_EQ(numerical.getValues(), expected);
     const auto jac = analytic.getJacobian();
     EXPECT_TRUE(jac.toDense().row(1).isZero(0));
-    // Forward differencing at 10 nm loses a few ulps of the metre-scale contact distance.
-    constexpr double slope_roundoff = 8 * std::numeric_limits<double>::epsilon() / 1e-8;
     EXPECT_TRUE(numerical.getJacobian().toDense().isApprox(jac.toDense(), slope_roundoff));
   }
+}
+
+TEST(CollisionMaximum, FreeBlockNeedsANonzeroWeight)  // NOLINT
+{
+  using Type = ContinuousCollisionType;
+  GradientResultsSet group;
+  group.is_continuous = true;
+  GradientResults at_start;
+  at_start.error_with_buffer = at_start.error = 0.25;
+  at_start.gradients[0].has_gradient = true;
+  at_start.gradients[0].cc_type = Type::CCType_Between;
+  at_start.cc_gradients[0] = at_start.gradients[0];
+  at_start.cc_gradients[0].scale = 0;
+  group.add(at_start);
+
+  GradientResults at_end;
+  at_end.error_with_buffer = at_end.error = 0.125;
+  at_end.cc_gradients[0].has_gradient = true;
+  at_end.cc_gradients[0].cc_type = Type::CCType_Time1;
+  group.add(at_end);
+
+  EXPECT_EQ(group.getMaxErrorResult(true, false), &group.results[1]);
+  EXPECT_EQ(group.getMaxErrorResult(false, true), &group.results[0]);
+  EXPECT_EQ(group.getMaxErrorResult(true, true), nullptr);
+  EXPECT_EQ(group.getMaxErrorT1(), at_end.error);
+  EXPECT_EQ(group.getMaxErrorWithBufferT1(), at_end.error_with_buffer);
 }
 
 TEST(CollisionMaximum, FixedOnlyTieAndNegativeErrors)  // NOLINT

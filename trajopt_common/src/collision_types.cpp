@@ -64,7 +64,7 @@ void CollisionCoeffData::setCollisionCoeff(const tesseract::common::LinkIdPair& 
 {
   lookup_table_.insert_or_assign(pair, checkCollisionCoeff(collision_coeff));
 
-  if (tesseract::common::almostEqualRelativeAndAbs(collision_coeff, 0.0))
+  if (collision_coeff == 0.0)
     zero_coeff_.insert(pair);
   else
     zero_coeff_.erase(pair);
@@ -80,7 +80,7 @@ double CollisionCoeffData::getCollisionCoeff(const tesseract::common::LinkIdPair
 
 bool CollisionCoeffData::hasZeroCoeff(const tesseract::common::LinkIdPair& pair) const
 {
-  return zero_coeff_.count(pair) != 0;
+  return getCollisionCoeff(pair) == 0.0;
 }
 
 const PairsCollisionCoeffData& CollisionCoeffData::getCollisionCoeffPairData() const { return lookup_table_; }
@@ -160,6 +160,7 @@ void LinkGradientResults::clear()
 
 void GradientResults::clear()
 {
+  contact_index = 0;
   error = 0;
   error_with_buffer = 0;
   gradients[0].clear();
@@ -186,12 +187,11 @@ void GradientResultsSet::add(GradientResults gradient_result)
 {
   for (std::size_t i = 0; i < 2; ++i)
   {
-    const auto& g = gradient_result.gradients[i];
-    if (!g.has_gradient)
-      continue;
-
-    // Update max error for LinkA and LinkB excluding values at T1
-    if (g.cc_type != tesseract::collision::ContinuousCollisionType::CCType_Time1)
+    const auto& start = gradient_result.gradients[i];
+    // Discrete results have one gradient. A cast carries independently weighted endpoints.
+    const auto& end = is_continuous ? gradient_result.cc_gradients[i] : start;
+    if (start.has_gradient && start.scale != 0 &&
+        start.cc_type != tesseract::collision::ContinuousCollisionType::CCType_Time1)
     {
       max_error[i].has_error[0] = true;
       max_error[i].error[0] = std::max(max_error[i].error[0], gradient_result.error);
@@ -199,8 +199,8 @@ void GradientResultsSet::add(GradientResults gradient_result)
           std::max(max_error[i].error_with_buffer[0], gradient_result.error_with_buffer);
     }
 
-    // Update max error for LinkA and LinkB excluding values at T0
-    if (g.cc_type != tesseract::collision::ContinuousCollisionType::CCType_Time0)
+    if (end.has_gradient && end.scale != 0 &&
+        end.cc_type != tesseract::collision::ContinuousCollisionType::CCType_Time0)
     {
       max_error[i].has_error[1] = true;
       max_error[i].error[1] = std::max(max_error[i].error[1], gradient_result.error);

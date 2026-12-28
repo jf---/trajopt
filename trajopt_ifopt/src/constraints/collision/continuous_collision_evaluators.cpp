@@ -199,6 +199,7 @@ void LVSContinuousCollisionEvaluator::calcCollisionsHelper(tesseract::collision:
     // Contains the contact distance threshold and coefficient for the given link pair
     const double margin = margin_data_.getCollisionMargin(pair.first);
     trajopt_common::removeInvalidContactResults(pair.second, margin, margin_buffer_, vars0_fixed, vars1_fixed);
+    trajopt_common::selectCastContacts(pair.second, collision_check_config_.contact_request.type);
   };
 
   // Under LVS_CONTINUOUS a segment longer than the longest valid segment length is split into casts of at most that
@@ -227,7 +228,10 @@ void LVSContinuousCollisionEvaluator::calcCollisionsHelper(tesseract::collision:
 
       contact_manager.setCollisionObjectsTransform(manip_active_link_ids_, transforms_cache0, transforms_cache1);
 
-      contact_manager.contactTest(contacts, collision_check_config_.contact_request);
+      contact_manager.contactTest(
+          contacts,
+          trajopt_common::castRequest(collision_check_config_.contact_request,
+                                      (i == 0 && vars0_fixed) || (i == last_cast_idx && vars1_fixed)));
       if (!contacts.empty())
       {
         dist_results.addInterpolatedCollisionResults(
@@ -242,7 +246,8 @@ void LVSContinuousCollisionEvaluator::calcCollisionsHelper(tesseract::collision:
     get_state_fn_(transforms_cache1, dof_vals1);
     contact_manager.setCollisionObjectsTransform(manip_active_link_ids_, transforms_cache0, transforms_cache1);
 
-    contact_manager.contactTest(dist_results, collision_check_config_.contact_request);
+    contact_manager.contactTest(
+        dist_results, trajopt_common::castRequest(collision_check_config_.contact_request, vars0_fixed || vars1_fixed));
 
     dist_results.filter(filter);
   }
