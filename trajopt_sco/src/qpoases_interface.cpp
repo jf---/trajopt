@@ -3,6 +3,8 @@ TRAJOPT_IGNORE_WARNINGS_PUSH
 #include <cmath>
 #include <Eigen/Eigen>
 #include <csignal>
+#include <limits>
+#include <stdexcept>
 TRAJOPT_IGNORE_WARNINGS_POP
 
 #include <trajopt_sco/qpoases_interface.hpp>
@@ -131,11 +133,15 @@ void qpOASESModel::updateConstraints()
 
 bool qpOASESModel::updateSolver()
 {
+  constexpr auto max_dimension = static_cast<std::size_t>(std::numeric_limits<qpOASES::int_t>::max());
+  if (vars_.size() > max_dimension || cnts_.size() > max_dimension)
+    throw std::overflow_error("Problem dimensions exceed the qpOASES index range");
+  const auto nv = static_cast<qpOASES::int_t>(vars_.size());
+  const auto nc = static_cast<qpOASES::int_t>(cnts_.size());
   bool solver_updated = false;
-  if (!qpoases_problem_ || vars_.size() != qpoases_problem_->getNV() || cnts_.size() != qpoases_problem_->getNC())
+  if (!qpoases_problem_ || nv != qpoases_problem_->getNV() || nc != qpoases_problem_->getNC())
   {
-    // Create Problem - this should be called only once
-    qpoases_problem_ = std::make_shared<SQProblem>(vars_.size(), cnts_.size());
+    qpoases_problem_ = std::make_shared<SQProblem>(nv, nc);
     qpoases_problem_->setOptions(qpoases_options_);
     solver_updated = true;
   }

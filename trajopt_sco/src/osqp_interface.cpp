@@ -81,7 +81,10 @@ void OSQPModelConfig::setDefaultOSQPSettings(OSQPSettings& settings)
   osqp_set_default_settings(&settings);
   settings.eps_abs = 1e-4;
   settings.eps_rel = 1e-6;
-  settings.max_iter = 8192;
+  // The subdivided arm-around-table model needs over 9,000 iterations
+  // with per-pose cast supports. Keep the primal and dual tolerances.
+  constexpr OSQPInt default_iteration_limit = 16384;
+  settings.max_iter = default_iteration_limit;
   settings.polishing = 1;
   settings.adaptive_rho = 1;
   settings.verbose = 0;
@@ -565,7 +568,8 @@ CvxOptStatus OSQPModel::optimize()
       }
     }
 
-    if (status == OSQP_SOLVED || status == OSQP_SOLVED_INACCURATE)
+    // Relaxed termination can exceed the requested trust bounds.
+    if (status == OSQP_SOLVED)
       return CVX_SOLVED;
     if (status == OSQP_PRIMAL_INFEASIBLE || status == OSQP_PRIMAL_INFEASIBLE_INACCURATE ||
         status == OSQP_DUAL_INFEASIBLE || status == OSQP_DUAL_INFEASIBLE_INACCURATE)

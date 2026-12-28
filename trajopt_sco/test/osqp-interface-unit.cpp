@@ -7,6 +7,8 @@ TRAJOPT_IGNORE_WARNINGS_POP
 
 #include <trajopt_sco/expr_ops.hpp>
 #include <trajopt_sco/osqp_interface.hpp>
+#include <trajopt_sco/modeling_utils.hpp>
+#include <trajopt_sco/optimizers.hpp>
 #include <trajopt_sco/solver_interface.hpp>
 
 using namespace sco;
@@ -44,6 +46,53 @@ VarVector addIllConditionedObjective(Model& model, std::size_t n_vars)
   return vars;
 }
 }  // namespace
+
+TEST(OSQPInterface, RejectsInaccurateBoundViolation)  // NOLINT
+{
+  auto config = std::make_shared<OSQPModelConfig>();
+  config->settings.max_iter = 1;
+  const auto solve = [&](double lower) {
+    const auto model = createModel(ModelType::OSQP, config);
+    const Var x = model->addVar("x", lower, 1.0);
+    model->update();
+    model->setObjective(exprMult(exprSquare(x), 0.5));
+    return model->optimize();
+  };
+
+  // The first primal iterate is zero. Only the relaxed termination check admits the second bound.
+  EXPECT_EQ(solve(0.0), CVX_SOLVED);
+  EXPECT_EQ(solve(2 * config->settings.eps_abs), CVX_FAILED);
+}
+
+TEST(OSQPInterface, FailedSolveAtMinimumTrustRegionIsNotConvergence)  // NOLINT
+{
+  auto config = std::make_shared<OSQPModelConfig>();
+  config->settings.max_iter = 1;
+  auto problem = std::make_shared<OptProb>(ModelType::OSQP, config);
+  problem->createVariables({ "x" });
+  auto cost = ScalarOfVector::construct([](const Eigen::VectorXd& x) {
+    const double residual = x[0] - 3.0;
+    return residual * residual;
+  });
+  problem->addCost(std::make_shared<CostFromFunc>(cost, problem->getVars(), "quadratic"));
+  BasicTrustRegionSQP solver(problem);
+  auto& params = solver.getParameters();
+  params.min_trust_box_size = params.trust_box_size;
+  solver.initialize({ 0.0 });
+
+  EXPECT_EQ(solver.optimize(), OPT_FAILED);
+  EXPECT_EQ(solver.results().n_qp_solves, 1);
+  EXPECT_EQ(solver.x().front(), 0.0);
+
+  // Shrinking across the lower bound must actually attempt the minimum box.
+  BasicTrustRegionSQP retry(problem);
+  retry.getParameters().trust_box_size = 2 * params.min_trust_box_size;
+  retry.getParameters().min_trust_box_size = params.min_trust_box_size;
+  retry.initialize({ 0.0 });
+  EXPECT_EQ(retry.optimize(), OPT_FAILED);
+  EXPECT_EQ(retry.results().n_qp_solves, 2);
+  EXPECT_EQ(retry.x().front(), 0.0);
+}
 
 // Moving a constraint to another variable keeps the dimensions and the number of nonzeros of the
 // constraint matrix, so only the index arrays tell the two sparsity patterns apart, and those first

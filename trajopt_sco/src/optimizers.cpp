@@ -820,9 +820,16 @@ OptStatus BasicTrustRegionSQP::optimize()
           TESSERACT_LOG_WARN("Convex solver failed. Enable debug logging to see solver output. Saving model to "
                              "/tmp/fail.lp");
           model_->writeToFile("/tmp/fail.lp");
+          // Only a solved model can justify convergence. A failed solve may
+          // shrink the box down to its minimum, never through it.
+          if (param_.trust_box_size <= param_.min_trust_box_size)
+          {
+            retval = OPT_FAILED;
+            goto cleanup;
+          }
           if (qp_solver_failures < (param_.max_qp_solver_failures - 1))
           {
-            adjustTrustRegion(param_.trust_shrink_ratio);
+            setTrustRegionSize(std::max(param_.min_trust_box_size, param_.trust_box_size * param_.trust_shrink_ratio));
             TESSERACT_LOG_INFO("shrunk trust region. new box size: {:.4f}", param_.trust_box_size);
             qp_solver_failures++;
             continue;
