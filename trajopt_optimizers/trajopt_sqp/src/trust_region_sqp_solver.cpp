@@ -43,6 +43,20 @@ namespace trajopt_sqp
 {
 namespace
 {
+// An online planner can set per-joint bounds on the problem after init.
+// Use that same box for the stopping test and for trial projection.
+bool readTrustBox(SQPResults& results, const QPProblem& problem)
+{
+  results.box_size = problem.getBoxSize();
+  if (results.box_size.size() != problem.getNumNLPVars() || results.box_size.size() == 0 ||
+      !results.box_size.allFinite() || (results.box_size.array() < 0).any())
+  {
+    TESSERACT_LOG_ERROR("Invalid SQP trust region bounds");
+    return false;
+  }
+  return true;
+}
+
 // The physical variables precede any slack variables in a trial. Evaluate both
 // the convex model and the real problem at exactly the point that may be kept.
 bool projectVariables(Eigen::Ref<Eigen::VectorXd> x, const QPProblem& problem)
@@ -314,16 +328,21 @@ bool TrustRegionSQPSolver::stepSQPSolver()
 void TrustRegionSQPSolver::runTrustRegionLoop()
 {
   const auto update_trust_bounds = [&]() {
-    if (!qp_solver->updateBounds(qp_problem->getBoundsLower(), qp_problem->getBoundsUpper()))
+    if (!readTrustBox(results_, *qp_problem) ||
+        !qp_solver->updateBounds(qp_problem->getBoundsLower(), qp_problem->getBoundsUpper()))
     {
       TESSERACT_LOG_ERROR("QP backend rejected trust region bounds");
       status_ = SQPStatus::kQPSolveFailed;
       return false;
     }
-    results_.box_size = qp_problem->getBoxSize();
     return true;
   };
 
+  if (!readTrustBox(results_, *qp_problem))
+  {
+    status_ = SQPStatus::kQPSolveFailed;
+    return;
+  }
   results_.trust_region_iteration = 0;
   int qp_solver_failures = 0;
   while (results_.box_size.maxCoeff() >= params.min_trust_box_size)
@@ -440,6 +459,8 @@ void TrustRegionSQPSolver::runTrustRegionLoop()
 
 SQPStatus TrustRegionSQPSolver::solveQPProblem()
 {
+  if (!readTrustBox(results_, *qp_problem))
+    return SQPStatus::kQPSolveFailed;
   bool backend_failed = false;
   return attemptQP(backend_failed);
 }
@@ -454,8 +475,7 @@ SQPStatus TrustRegionSQPSolver::attemptQP(bool& backend_failed)
     auto trial = qp_solver->getSolution();
     const auto variables = qp_problem->getNumNLPVars();
     if (trial.size() != qp_problem->getNumQPVars() || trial.size() < variables || !trial.allFinite() ||
-        results_.box_size.size() != variables || !results_.box_size.allFinite() ||
-        (results_.box_size.array() < 0).any() || !projectVariables(trial.head(variables), *qp_problem))
+        !projectVariables(trial.head(variables), *qp_problem))
     {
       TESSERACT_LOG_ERROR("Invalid QP trial variables or bounds");
       return SQPStatus::kQPSolveFailed;

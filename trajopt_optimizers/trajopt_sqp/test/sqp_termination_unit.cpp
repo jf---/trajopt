@@ -111,3 +111,34 @@ TEST_F(SQPTermination, FailureShrinkingToTinyBoxIsATinyBoxExit)  // NOLINT
   EXPECT_EQ(solver.getStatus(), SQPStatus::kConverged);
   EXPECT_EQ(scripted->solves, 1);
 }
+
+TEST_F(SQPTermination, OnlineStepHonorsPerJointBox)  // NOLINT
+{
+  const double minimum = trajopt_sqp::SQPParameters{}.min_trust_box_size;
+  for (const double initial_box : { minimum / 2, minimum, 1.0 })
+  {
+    auto qp = makeProblem();
+    qp->setVariables(Eigen::Vector2d(0.8, 0).data());
+    trajopt_sqp::TrustRegionSQPSolver solver(scriptedOsqp());
+    solver.params.initial_trust_box_size = initial_box;
+    ASSERT_TRUE(solver.init(qp));
+    // All runs submit identical anisotropic bounds. Joint 1 can reach its target.
+    qp->setBoxSize(Eigen::Vector2d(minimum, 1.0));
+    EXPECT_FALSE(solver.stepSQPSolver());
+    EXPECT_LT(solver.getResults().best_var_vals[1], -minimum);
+  }
+}
+
+TEST_F(SQPTermination, InvalidOnlineBoxIsNotConvergence)  // NOLINT
+{
+  auto qp = makeProblem();
+  auto backend = scriptedOsqp();
+  trajopt_sqp::TrustRegionSQPSolver solver(backend);
+  ASSERT_TRUE(solver.init(qp));
+  ASSERT_FALSE(solver.stepSQPSolver());
+  const int solves = backend->solves;
+  qp->setBoxSize(Eigen::Vector2d(-1, 0));
+  solver.runTrustRegionLoop();
+  EXPECT_EQ(solver.getStatus(), SQPStatus::kQPSolveFailed);
+  EXPECT_EQ(backend->solves, solves);
+}
