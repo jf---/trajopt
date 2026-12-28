@@ -158,6 +158,14 @@ std::vector<trajopt_ifopt::Bounds> IfoptQPProblem::getVariableBounds() const
 
 void IfoptQPProblem::convexify()
 {
+  // setup() fixes the number and signs of the slack columns.
+  const auto bounds = nlp_->getBoundsOnConstraints();
+  if (bounds.size() != constraint_types_.size())
+    throw std::runtime_error("IfoptQPProblem: constraint count changed since setup()");
+  for (std::size_t i = 0; i < bounds.size(); ++i)
+    if (bounds[i].getType() != constraint_types_[i])
+      throw std::runtime_error("IfoptQPProblem: bound type changed since setup() for row " + std::to_string(i));
+
   // This must be called prior to updateGradient
   updateHessian();
 
@@ -579,10 +587,11 @@ IfoptQPProblem::evaluateConvexConstraintViolations(const Eigen::Ref<const Eigen:
 {
   const Eigen::VectorXd result_lin =
       constraint_matrix_.block(0, 0, num_nlp_cnts_, num_nlp_vars_) * var_vals.head(num_nlp_vars_);  // NOLINT
-  const Eigen::VectorXd constraint_value = constraint_constant_ + result_lin;
+  // The QP bounds already account for the affine constant of each row.
+  Eigen::VectorXd violations = (bounds_lower_.head(num_nlp_cnts_) - result_lin)
+                                   .cwiseMax(result_lin - bounds_upper_.head(num_nlp_cnts_))
+                                   .cwiseMax(0.0);
 
-  Eigen::VectorXd violations(constraint_value.rows());
-  trajopt_ifopt::calcBoundsViolations(violations, constraint_value, nlp_->getBoundsOnConstraints());
   // Use the frozen QP rows even after setVariables() has replaced the contact data.
   // Secondary planes follow NLP row order and share their row's single upper-bound slack.
   const Eigen::Index first = num_nlp_cnts_ + num_qp_vars_;

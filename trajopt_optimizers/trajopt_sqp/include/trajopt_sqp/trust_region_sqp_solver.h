@@ -128,6 +128,9 @@ protected:
   std::vector<std::shared_ptr<SQPCallback>> callbacks_;
 
   void constraintMeritCoeffChanged();
+
+private:
+  SQPStatus attemptQP(bool& backend_failed);
 };
 
 }  // namespace trajopt_sqp

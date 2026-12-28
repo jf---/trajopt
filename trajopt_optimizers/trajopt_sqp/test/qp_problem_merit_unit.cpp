@@ -8,6 +8,7 @@
 TRAJOPT_IGNORE_WARNINGS_PUSH
 #include <gtest/gtest.h>
 #include <Eigen/Core>
+#include <OsqpEigen/OsqpEigen.h>
 #include <array>
 #include <stdexcept>
 #include <functional>
@@ -352,7 +353,46 @@ void expectDiagonalHessian(const trajopt_sqp::TrajOptQPProblem& qp, const Eigen:
   const Eigen::MatrixXd expected = diagonal.asDiagonal();
   EXPECT_TRUE(hessian.isApprox(expected)) << hessian;
 }
+
+// With zero objective a feasible seed is a fixed point. Stop before later iterations can repair a bad seed.
+void expectWarmStart(const trajopt_sqp::QPProblem& qp, const Eigen::VectorXd& expected)
+{
+  trajopt_sqp::OSQPEigenSolver solver;
+  auto& settings = *solver.solver_->settings();
+  settings.setMaxIteration(1);
+  settings.setPolish(false);
+  settings.getSettings()->check_termination = 1;
+  const Eigen::Index n = qp.getNumQPVars();
+  ASSERT_TRUE(solver.init(n, qp.getNumQPConstraints()));
+  ASSERT_TRUE(solver.updateHessianMatrix(trajopt_ifopt::Jacobian(n, n)));
+  ASSERT_TRUE(solver.updateGradient(Eigen::VectorXd::Zero(n)));
+  ASSERT_TRUE(solver.updateLinearConstraintsMatrix(qp.getConstraintMatrix()));
+  ASSERT_TRUE(solver.updateBounds(qp.getBoundsLower(), qp.getBoundsUpper()));
+  ASSERT_TRUE(solver.setWarmStart(qp));
+  ASSERT_TRUE(solver.solve());
+  expectVectorNear(solver.getSolution(), expected, settings.getSettings()->eps_abs);
+}
 }  // namespace
+
+TEST(QPProblemMerit, OSQPWarmStartWithEmptySets)  // NOLINT
+{
+  for (int empty_count : { 0, 3 })
+  {
+    SCOPED_TRACE(empty_count);
+    const auto t = makeVariables({ toVectorXd({ -1 }) });
+    trajopt_sqp::TrajOptQPProblem qp(t.variables);
+    for (int i = 0; i < empty_count; ++i)
+      qp.addConstraintSet(std::make_shared<EmptyTestSet>("empty" + std::to_string(i)));
+    qp.addConstraintSet(std::make_shared<LinearTestSet>(
+        Dynamic{}, t.vars[0], "active", trajopt_ifopt::BoundGreaterZero, constantWeights(toVectorXd({ 1 }))));
+    qp.setup();
+    qp.convexify();
+
+    ASSERT_EQ(qp.evaluateConvexConstraintViolations(qp.getVariableValues()).raw.size(), empty_count + 1);
+    ASSERT_EQ(qp.getConstraintMatrix().rows(), 3);
+    expectWarmStart(qp, toVectorXd({ -1, 1 }));
+  }
+}
 
 // A merit set with no rows still owns its merit-coefficient slot, so each later set is penalized by its own.
 TEST(QPProblemMerit, EmptySetKeepsItsMeritCoefficientSlot)  // NOLINT
@@ -884,6 +924,7 @@ TEST(QPProblemMerit, SquaredSlackRowsCoexistWithPenaltyAndMeritRows)  // NOLINT
   EXPECT_TRUE(squared_rows.isApprox(expected_rows)) << squared_rows;
   expectVectorNear(qp->getGradient().segment(7, 2), toVectorXd({ 2.0, 3.0 }));
   expectVectorNear(qp->getGradient().tail(2), toVectorXd({ 0.0, 0.0 }));
+  expectWarmStart(*qp, toVectorXd({ 0.5, 0.8, -0.3, 0.4, -0.6, 0.3, -0.1, 0.3, 0, 0, 0.4, 0.6, 0, 0.6, 0.4 }));
 
   Eigen::VectorXd qp_vals = Eigen::VectorXd::Zero(qp->getNumQPVars());
   qp_vals.head(7) = qp->getVariableValues();
@@ -1114,6 +1155,7 @@ TEST(QPProblemMerit, IfoptContactPlanesShareSlack)  // NOLINT
   EXPECT_EQ(qp.getBoundsUpper()[7], 1.5);
   EXPECT_EQ(qp.getBoundsLower()[6], 0);
   EXPECT_EQ(qp.getGradient()[4], 7);
+  expectWarmStart(qp, toVectorXd({ 0, 1, 0, 0, 1 }));
 
   const auto trial = toVectorXd({ 0, 2 });
   qp.setVariables(trial.data());
@@ -1121,6 +1163,54 @@ TEST(QPProblemMerit, IfoptContactPlanesShareSlack)  // NOLINT
   EXPECT_EQ(qp.getExactConstraintViolations().raw[1], 0.5);
   EXPECT_EQ(qp.evaluateConvexConstraintViolations(trial).raw[1], 0.5);
   EXPECT_EQ(qp.evaluateConvexConstraintViolations(toVectorXd({ 0, 1.75, 0, 0, 9 })).weighted[1], 0.25);
+  expectWarmStart(qp, toVectorXd({ 0, 2, 0, 0, 0.5 }));
+}
+
+TEST(QPProblemMerit, IfoptRejectsChangedConstraintBoundType)  // NOLINT
+{
+  using namespace trajopt_ifopt;
+  const auto t = makeVariables({ toVectorXd({ 0 }), toVectorXd({ 1.75 }) });
+  trajopt_sqp::IfoptQPProblem qp(t.variables);
+  const std::array<std::shared_ptr<const Var>, 2> vars{ t.vars[0], t.vars[1] };
+  auto cnt = std::make_shared<ContinuousCollisionConstraint>(std::make_shared<CornerEvaluator>(), vars, true, false);
+  cnt->setBounds({ BoundGreaterZero });
+  qp.addConstraintSet(cnt);
+  qp.setup();
+
+  for (const auto& bound : { BoundSmallerZero, BoundZero })
+  {
+    cnt->setBounds({ bound });
+    EXPECT_THROW(qp.convexify(), std::runtime_error);
+    EXPECT_EQ(qp.getNumQPConstraints(), 4);
+  }
+
+  cnt->setBounds({ Bounds(0.5, kInf) });
+  qp.convexify();
+  EXPECT_EQ(qp.getConstraintMatrix().coeff(0, 2), 1);
+  EXPECT_EQ(qp.evaluateConvexConstraintViolations(qp.getVariableValues()).raw[0], 0.25);
+}
+
+TEST(QPProblemMerit, IfoptContactPlanesKeepConvexifiedBounds)  // NOLINT
+{
+  using namespace trajopt_ifopt;
+  const auto t = makeVariables({ toVectorXd({ 0 }), toVectorXd({ 1.75 }) });
+  trajopt_sqp::IfoptQPProblem qp(t.variables);
+  const std::array<std::shared_ptr<const Var>, 2> vars{ t.vars[0], t.vars[1] };
+  auto cnt = std::make_shared<ContinuousCollisionConstraint>(std::make_shared<CornerEvaluator>(), vars, true, false);
+  qp.addConstraintSet(cnt);
+  qp.setup();
+  qp.convexify();
+
+  const auto left = toVectorXd({ 0, 1.6875 });
+  const auto right = toVectorXd({ 0, 1.8125 });
+  cnt->setBounds({ Bounds(-kInf, 0.25) });
+  EXPECT_EQ(qp.getExactConstraintViolations().raw[0], 0);
+  EXPECT_EQ(qp.evaluateConvexConstraintViolations(left).raw[0], 0.3125);
+  EXPECT_EQ(qp.evaluateConvexConstraintViolations(right).raw[0], 0.3125);
+
+  qp.convexify();
+  EXPECT_EQ(qp.evaluateConvexConstraintViolations(left).raw[0], 0.0625);
+  EXPECT_EQ(qp.evaluateConvexConstraintViolations(right).raw[0], 0.0625);
 }
 
 TEST(QPProblemMerit, IfoptSingleContactAfterCorner)  // NOLINT

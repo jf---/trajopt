@@ -22,6 +22,7 @@
  * limitations under the License.
  */
 #include <trajopt_sqp/piqp_solver.h>
+#include "qp_data_checks.h"
 
 #include <algorithm>
 #include <cmath>
@@ -198,6 +199,8 @@ bool PIQPSolver::updateHessianMatrix(const trajopt_ifopt::Jacobian& hessian)
 {
   QPSizeMismatchError::check(QPInput::kHessianRows, num_vars_, hessian.rows());
   QPSizeMismatchError::check(QPInput::kHessianCols, num_vars_, hessian.cols());
+  if (!detail::hasFiniteCoefficients(hessian, 2.0))
+    return false;
 
   // PIQP minimizes 0.5 * x' * P * x, so P is twice the QP Hessian; it reads only the upper triangle
   hessian_ = hessian.triangularView<Eigen::Upper>();
@@ -209,6 +212,8 @@ bool PIQPSolver::updateHessianMatrix(const trajopt_ifopt::Jacobian& hessian)
 bool PIQPSolver::updateGradient(const Eigen::Ref<const Eigen::VectorXd>& gradient)
 {
   QPSizeMismatchError::check(QPInput::kGradient, num_vars_, gradient.size());
+  if (!gradient.allFinite())
+    return false;
   gradient_ = gradient;
   setup_needed_ = true;
   return true;
@@ -217,6 +222,8 @@ bool PIQPSolver::updateGradient(const Eigen::Ref<const Eigen::VectorXd>& gradien
 bool PIQPSolver::updateLowerBound(const Eigen::Ref<const Eigen::VectorXd>& lowerBound)
 {
   QPSizeMismatchError::check(QPInput::kLowerBound, num_cnts_, lowerBound.size());
+  if (lowerBound.hasNaN())
+    return false;
   bounds_lower_ = lowerBound.cwiseMax(-PIQP_INF);
   return true;
 }
@@ -224,6 +231,8 @@ bool PIQPSolver::updateLowerBound(const Eigen::Ref<const Eigen::VectorXd>& lower
 bool PIQPSolver::updateUpperBound(const Eigen::Ref<const Eigen::VectorXd>& upperBound)
 {
   QPSizeMismatchError::check(QPInput::kUpperBound, num_cnts_, upperBound.size());
+  if (upperBound.hasNaN())
+    return false;
   bounds_upper_ = upperBound.cwiseMin(PIQP_INF);
   return true;
 }
@@ -234,13 +243,20 @@ bool PIQPSolver::updateBounds(const Eigen::Ref<const Eigen::VectorXd>& lowerBoun
   // Check both before either is stored, so a rejected update leaves both bounds as they were
   QPSizeMismatchError::check(QPInput::kLowerBound, num_cnts_, lowerBound.size());
   QPSizeMismatchError::check(QPInput::kUpperBound, num_cnts_, upperBound.size());
-  return updateLowerBound(lowerBound) && updateUpperBound(upperBound);
+  if (lowerBound.hasNaN() || upperBound.hasNaN())
+    return false;
+
+  bounds_lower_ = lowerBound.cwiseMax(-PIQP_INF);
+  bounds_upper_ = upperBound.cwiseMin(PIQP_INF);
+  return true;
 }
 
 bool PIQPSolver::updateLinearConstraintsMatrix(const trajopt_ifopt::Jacobian& linearConstraintsMatrix)
 {
   QPSizeMismatchError::check(QPInput::kConstraintMatrixRows, num_cnts_, linearConstraintsMatrix.rows());
   QPSizeMismatchError::check(QPInput::kConstraintMatrixCols, num_vars_, linearConstraintsMatrix.cols());
+  if (!detail::hasFiniteCoefficients(linearConstraintsMatrix))
+    return false;
 
   constraint_matrix_ = linearConstraintsMatrix;
   setup_needed_ = true;

@@ -61,6 +61,68 @@ TEST(OSQPEigenSolverUnit, SuccessfulSolveClearsFailure)  // NOLINT
   EXPECT_EQ(solver.getSolverStatus(), QPSolverStatus::kInitialized);
 }
 
+TEST(OSQPEigenSolverUnit, RejectsInaccurateBoundViolation)  // NOLINT
+{
+  const auto identity = trajopt_sqp::test::makeIdentityLike(1, 1);
+  OSQPEigenSolver solver;
+  solver.solver_->settings()->setMaxIteration(1);
+  const double tolerance = solver.solver_->settings()->getSettings()->eps_abs;
+  ASSERT_TRUE(solver.init(1, 1));
+  ASSERT_TRUE(solver.updateHessianMatrix(identity));
+  ASSERT_TRUE(solver.updateGradient(Eigen::VectorXd::Zero(1)));
+  ASSERT_TRUE(solver.updateLinearConstraintsMatrix(identity));
+  // The initial iterate satisfies only the relaxed stopping criterion.
+  ASSERT_TRUE(solver.updateBounds(Eigen::VectorXd::Constant(1, 2 * tolerance), Eigen::VectorXd::Ones(1)));
+  EXPECT_FALSE(solver.solve());
+  EXPECT_EQ(solver.getSolverStatus(), QPSolverStatus::kFailed);
+  ASSERT_TRUE(solver.updateLowerBound(Eigen::VectorXd::Zero(1)));
+  EXPECT_TRUE(solver.solve());
+}
+
+TEST(OSQPEigenSolverUnit, RejectedUpdatesKeepTheProblem)  // NOLINT
+{
+  constexpr double inf = std::numeric_limits<double>::infinity();
+  constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
+  const auto identity = trajopt_sqp::test::makeIdentityLike(2, 2);
+  OSQPEigenSolver solver;
+  const double tol = solver.solver_->settings()->getSettings()->eps_abs;
+  ASSERT_TRUE(solver.init(2, 2));
+  ASSERT_TRUE(solver.updateHessianMatrix(identity));
+  ASSERT_TRUE(solver.updateGradient(Eigen::Vector2d(-4.0, 4.0)));
+  ASSERT_TRUE(solver.updateLinearConstraintsMatrix(identity));
+  ASSERT_TRUE(solver.updateBounds(Eigen::Vector2d(-inf, -1.0), Eigen::Vector2d(1.0, inf)));
+
+  // Before setup, OSQP points into the wrapper's bound vectors.
+  const Eigen::Vector2d bad(0.0, kNaN);
+  EXPECT_FALSE(solver.updateBounds(Eigen::Vector2d::Zero(), bad));
+  ASSERT_TRUE(solver.solve());
+  EXPECT_TRUE(solver.getSolution().isApprox(Eigen::Vector2d(1.0, -1.0), tol));
+
+  EXPECT_FALSE(solver.updateBounds(bad, Eigen::Vector2d::Zero()));
+  EXPECT_FALSE(solver.updateUpperBound(bad));
+  EXPECT_FALSE(solver.updateLowerBound(bad));
+  for (double value : { kNaN, inf, -inf })
+  {
+    trajopt_ifopt::Jacobian invalid(2, 2);
+    invalid.reserve(Eigen::Vector2i::Constant(2));
+    invalid.insert(0, 0) = 1.0;
+    invalid.insert(1, 1) = value;
+    ASSERT_FALSE(solver.updateGradient(Eigen::Vector2d(0.0, value)));
+    ASSERT_FALSE(solver.updateHessianMatrix(invalid));
+    ASSERT_FALSE(solver.updateLinearConstraintsMatrix(invalid));
+  }
+  auto overflow = identity;
+  overflow.coeffRef(1, 1) = std::numeric_limits<double>::max();
+  ASSERT_FALSE(solver.updateHessianMatrix(overflow));
+  ASSERT_TRUE(solver.solve());
+  EXPECT_TRUE(solver.getSolution().isApprox(Eigen::Vector2d(1.0, -1.0), tol));
+
+  ASSERT_TRUE(solver.updateLowerBound(Eigen::Vector2d(-inf, -0.5)));
+  ASSERT_TRUE(solver.updateUpperBound(Eigen::Vector2d(0.5, inf)));
+  ASSERT_TRUE(solver.solve());
+  EXPECT_TRUE(solver.getSolution().isApprox(Eigen::Vector2d(0.5, -0.5), tol));
+}
+
 TEST(OSQPEigenSolverUnit, SmallGradientEntriesReachTheSolver)  // NOLINT
 {
   // The solver takes the QP as given: a gradient entry of 5e-8 is not dropped

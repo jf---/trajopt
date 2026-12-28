@@ -22,8 +22,10 @@
  * limitations under the License.
  */
 #include <trajopt_sqp/osqp_eigen_solver.h>
+#include "qp_data_checks.h"
 #include <trajopt_sqp/qp_problem.h>
 
+#include <cmath>
 #include <trajopt_common/macros.h>
 TRAJOPT_IGNORE_WARNINGS_PUSH
 #include <OsqpEigen/OsqpEigen.h>
@@ -53,6 +55,10 @@ void OSQPEigenSolver::setDefaultOSQPSettings(OsqpEigen::Settings& settings)
   settings.setVerbosity(false);
   settings.setWarmStart(true);
   settings.setPolish(true);
+  // Balance primal convergence in the cone and box problems against
+  // dual convergence on dense octrees, including fixed-rho solves.
+  constexpr double initial_rho = 0.15;
+  settings.setRho(initial_rho);
   settings.setAdaptiveRho(true);
   settings.setMaxIteration(8192);
   settings.setAbsoluteTolerance(1e-4);
@@ -156,14 +162,13 @@ bool OSQPEigenSolver::solve()
     std::cout << "OSQP Upper Bounds: " << u_vec.transpose().format(format) << '\n';
   }
 
-  /** @todo Need to check if this is what we want in the new version */
   const auto solveExitFlag = solver_->solveProblem();
   const auto status = solver_->getStatus();
   if (OSQP_COMPARE_DEBUG_MODE)
     std::cout << "OSQP Status Value: " << static_cast<int>(solver_->getStatus()) << '\n';
 
-  if ((solveExitFlag == OsqpEigen::ErrorExitFlag::NoError) &&
-      ((status == OsqpEigen::Status::Solved) || (status == OsqpEigen::Status::SolvedInaccurate)))
+  // SolvedInaccurate permits a larger residual than the bounds allow.
+  if (solveExitFlag == OsqpEigen::ErrorExitFlag::NoError && status == OsqpEigen::Status::Solved)
   {
     if (OSQP_COMPARE_DEBUG_MODE)
     {
@@ -212,6 +217,8 @@ bool OSQPEigenSolver::solve()
     }
   }
 
+  // Do not seed the next problem with a rejected primal or dual iterate.
+  osqp_cold_start(solver_->solver().get());
   solver_status_ = QPSolverStatus::kFailed;
   return false;
 }
@@ -222,6 +229,8 @@ bool OSQPEigenSolver::updateHessianMatrix(const trajopt_ifopt::Jacobian& hessian
 {
   QPSizeMismatchError::check(QPInput::kHessianRows, num_vars_, hessian.rows());
   QPSizeMismatchError::check(QPInput::kHessianCols, num_vars_, hessian.cols());
+  if (!detail::hasFiniteCoefficients(hessian, 2.0))
+    return false;
 
   // Also multiply by 2 because OSQP is multiplying by (1/2) for the objective fuction
   auto h2 = 2.0 * hessian; /** @todo This should be handled already by who is calling this function */
@@ -235,6 +244,8 @@ bool OSQPEigenSolver::updateHessianMatrix(const trajopt_ifopt::Jacobian& hessian
 bool OSQPEigenSolver::updateGradient(const Eigen::Ref<const Eigen::VectorXd>& gradient)
 {
   QPSizeMismatchError::check(QPInput::kGradient, num_vars_, gradient.size());
+  if (!gradient.allFinite())
+    return false;
   gradient_ = gradient;
 
   if (solver_->isInitialized())
@@ -246,6 +257,8 @@ bool OSQPEigenSolver::updateGradient(const Eigen::Ref<const Eigen::VectorXd>& gr
 bool OSQPEigenSolver::updateLowerBound(const Eigen::Ref<const Eigen::VectorXd>& lowerBound)
 {
   QPSizeMismatchError::check(QPInput::kLowerBound, num_cnts_, lowerBound.size());
+  if (lowerBound.hasNaN())
+    return false;
   bounds_lower_ = lowerBound.cwiseMax(Eigen::VectorXd::Ones(num_cnts_) * -OSQP_INFTY);
   return solver_->updateLowerBound(bounds_lower_);
 }
@@ -253,6 +266,8 @@ bool OSQPEigenSolver::updateLowerBound(const Eigen::Ref<const Eigen::VectorXd>& 
 bool OSQPEigenSolver::updateUpperBound(const Eigen::Ref<const Eigen::VectorXd>& upperBound)
 {
   QPSizeMismatchError::check(QPInput::kUpperBound, num_cnts_, upperBound.size());
+  if (upperBound.hasNaN())
+    return false;
   bounds_upper_ = upperBound.cwiseMin(Eigen::VectorXd::Ones(num_cnts_) * OSQP_INFTY);
   return solver_->updateUpperBound(bounds_upper_);
 }
@@ -262,6 +277,9 @@ bool OSQPEigenSolver::updateBounds(const Eigen::Ref<const Eigen::VectorXd>& lowe
 {
   QPSizeMismatchError::check(QPInput::kLowerBound, num_cnts_, lowerBound.size());
   QPSizeMismatchError::check(QPInput::kUpperBound, num_cnts_, upperBound.size());
+  if (lowerBound.hasNaN() || upperBound.hasNaN())
+    return false;
+
   bounds_lower_ = lowerBound.cwiseMax(Eigen::VectorXd::Ones(num_cnts_) * -OSQP_INFTY);
   bounds_upper_ = upperBound.cwiseMin(Eigen::VectorXd::Ones(num_cnts_) * OSQP_INFTY);
 
@@ -275,6 +293,8 @@ bool OSQPEigenSolver::updateLinearConstraintsMatrix(const trajopt_ifopt::Jacobia
 {
   QPSizeMismatchError::check(QPInput::kConstraintMatrixRows, num_cnts_, linearConstraintsMatrix.rows());
   QPSizeMismatchError::check(QPInput::kConstraintMatrixCols, num_vars_, linearConstraintsMatrix.cols());
+  if (!detail::hasFiniteCoefficients(linearConstraintsMatrix))
+    return false;
 
   if (solver_->isInitialized())
     return solver_->updateLinearConstraintsMatrix(linearConstraintsMatrix);
@@ -303,27 +323,22 @@ bool OSQPEigenSolver::setWarmStart(const QPProblem& qp_problem)
   // If there are slack variables, compute them from constraint violations
   if (num_slacks > 0)
   {
-    // Evaluate constraint violations at current NLP variables
-    const Eigen::VectorXd violations = qp_problem.evaluateConvexConstraintViolations(nlp_vars).raw;
+    // A TrajOpt merit set can contribute zero or many rows. Evaluate all rows with zero slack.
+    const auto& matrix = qp_problem.getConstraintMatrix();
+    const auto& lower = qp_problem.getBoundsLower();
+    const auto& upper = qp_problem.getBoundsUpper();
+    const Eigen::VectorXd values = matrix * x0_;
 
-    // Get the constraint matrix (row-major)
-    const trajopt_ifopt::Jacobian& constraint_matrix = qp_problem.getConstraintMatrix();
-
-    for (Eigen::Index k = 0; k < violations.size(); ++k)
+    for (Eigen::Index row = 0; row < matrix.outerSize(); ++row)
     {
-      for (trajopt_ifopt::Jacobian::InnerIterator it(constraint_matrix, k); it; ++it)
+      for (trajopt_ifopt::Jacobian::InnerIterator it(matrix, row); it; ++it)
       {
-        const Eigen::Index col_idx = it.col();
-        const double coeff = it.value();
+        if (it.col() < num_nlp_vars || it.value() == 0.0)
+          continue;
 
-        // Slack variables start at index num_nlp_vars
-        if (col_idx >= num_nlp_vars && std::abs(coeff) > 1e-14)
-        {
-          // Slack is computed as: slack = violation / coefficient
-          double slack = violations(k) / coeff;
-          // Enforce non-negativity constraint on slack variables
-          x0_(col_idx) = std::max(0.0, slack);
-        }
+        // A shared slack must satisfy every plane, including those after the variable bounds.
+        const double bound = it.value() > 0.0 ? lower[row] : upper[row];
+        x0_[it.col()] = std::max(x0_[it.col()], (bound - values[row]) / it.value());
       }
     }
   }

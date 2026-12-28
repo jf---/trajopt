@@ -224,6 +224,8 @@ class RejectingSolver final : public trajopt_sqp::test::ScriptedQPSolver
 public:
   RejectingSolver() : ScriptedQPSolver(std::make_shared<trajopt_sqp::OSQPEigenSolver>()) {}
 
+  bool accept_clear{ true };
+  bool clear() override { return accept_clear && ScriptedQPSolver::clear(); }
   bool accept_init{ true };
   bool accept_warm_start{ true };
   int accepted_gradients{ std::numeric_limits<int>::max() };
@@ -334,6 +336,46 @@ TEST_F(SQPIterationCap, RejectNonFiniteTrialWithoutPublishingIt)  // NOLINT
   EXPECT_EQ(solver.getStatus(), SQPStatus::kQPSolveFailed);
   EXPECT_EQ(qp->getVariableValues()[0], 0.0);
   EXPECT_EQ(solver.getResults().best_var_vals[0], 0.0);
+}
+
+TEST_F(SQPIterationCap, InvalidSolutionCannotBecomeTinyBoxConvergence)  // NOLINT
+{
+  auto backend = std::make_shared<TrialSolver>(std::numeric_limits<double>::quiet_NaN());
+  trajopt_sqp::TrustRegionSQPSolver solver(backend);
+  solver.params.initial_trust_box_size = 1.5 * solver.params.min_trust_box_size;
+  solver.solve(makeProblem());
+  EXPECT_EQ(solver.getStatus(), SQPStatus::kQPSolveFailed);
+  EXPECT_EQ(backend->solves, 1);
+  EXPECT_FALSE(solver.verifySQPSolverConvergence());
+}
+
+TEST_F(SQPIterationCap, ProjectTrialInsideCurrentTrustBox)  // NOLINT
+{
+  auto qp = makeProblem(std::nullopt, 1.0);
+  trajopt_sqp::TrustRegionSQPSolver solver(std::make_shared<TrialSolver>(3.0));
+  solver.params.initial_trust_box_size = 0.125;
+  solver.params.max_iter = 1;
+  solver.solve(qp);
+  const auto& result = solver.getResults();
+  EXPECT_EQ(result.best_var_vals[0], solver.params.initial_trust_box_size);
+  EXPECT_EQ(qp->getVariableValues(), result.best_var_vals);
+  EXPECT_EQ(result.new_var_vals[0], result.best_var_vals[0]);
+  const double residual = 1.0 - solver.params.initial_trust_box_size;
+  EXPECT_EQ(result.best_costs[0], residual * residual);
+}
+
+TEST_F(SQPIterationCap, FailedClearCannotExposePreviousSolution)  // NOLINT
+{
+  auto backend = std::make_shared<RejectingSolver>();
+  trajopt_sqp::TrustRegionSQPSolver solver(backend);
+  solver.solve(makeProblem());
+  ASSERT_EQ(solver.getStatus(), SQPStatus::kConverged);
+  ASSERT_NE(solver.getResults().best_var_vals.size(), 0);
+  backend->accept_clear = false;
+  solver.solve(makeProblem(0.5));
+  EXPECT_EQ(solver.getStatus(), SQPStatus::kQPSolveFailed);
+  EXPECT_EQ(solver.getResults().best_var_vals.size(), 0);
+  EXPECT_FALSE(solver.verifySQPSolverConvergence());
 }
 
 TEST_F(SQPIterationCap, ZeroIterationBudgetEndsWithoutAStep)  // NOLINT

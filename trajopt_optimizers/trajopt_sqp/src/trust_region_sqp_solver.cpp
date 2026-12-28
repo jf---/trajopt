@@ -79,6 +79,8 @@ TrustRegionSQPSolver::TrustRegionSQPSolver(QPSolver::Ptr qp_solver) : qp_solver(
 bool TrustRegionSQPSolver::init(QPProblem::Ptr qp_prob)
 {
   qp_problem = std::move(qp_prob);
+  status_ = SQPStatus::kRunning;
+  results_ = SQPResults{};
 
   // The QP solver may hold another problem's data and warm start: the first step of every solve sets it up afresh
   if (!qp_solver->clear())
@@ -218,6 +220,9 @@ void TrustRegionSQPSolver::solve(const QPProblem::Ptr& qp_problem)
 
 bool TrustRegionSQPSolver::verifySQPSolverConvergence()
 {
+  if (status_ == SQPStatus::kQPSolveFailed)
+    return false;
+
   // Check if constraints are satisfied
   if (results_.best_constraint_violations.raw.size() == 0)
   {
@@ -329,13 +334,14 @@ void TrustRegionSQPSolver::runTrustRegionLoop()
     results_.overall_iteration++;
     results_.trust_region_iteration++;
 
-    // Solve the current QP problem
-    status_ = solveQPProblem();
+    // A backend failure can be retried in a smaller region. An invalid
+    // "successful" solution must never become convergence on a tiny box.
+    bool backend_failed = false;
+    status_ = attemptQP(backend_failed);
+    if (!backend_failed && status_ != SQPStatus::kRunning)
+      return;
 
-    if (status_ == SQPStatus::kStoppedByCallback)
-      return;  // Respect callbacks and exit gracefully
-
-    if (status_ != SQPStatus::kRunning)
+    if (backend_failed)
     {
       qp_solver_failures++;
       TESSERACT_LOG_WARN("Convex solver failed ({}/{})!", qp_solver_failures, params.max_qp_solver_failures);
@@ -434,19 +440,30 @@ void TrustRegionSQPSolver::runTrustRegionLoop()
 
 SQPStatus TrustRegionSQPSolver::solveQPProblem()
 {
-  // Solve the QP
+  bool backend_failed = false;
+  return attemptQP(backend_failed);
+}
+
+SQPStatus TrustRegionSQPSolver::attemptQP(bool& backend_failed)
+{
   bool succeed = qp_solver->solve();
+  backend_failed = !succeed;
 
   if (succeed)
   {
     auto trial = qp_solver->getSolution();
     const auto variables = qp_problem->getNumNLPVars();
     if (trial.size() != qp_problem->getNumQPVars() || trial.size() < variables || !trial.allFinite() ||
-        !projectVariables(trial.head(variables), *qp_problem))
+        results_.box_size.size() != variables || !results_.box_size.allFinite() ||
+        (results_.box_size.array() < 0).any() || !projectVariables(trial.head(variables), *qp_problem))
     {
       TESSERACT_LOG_ERROR("Invalid QP trial variables or bounds");
       return SQPStatus::kQPSolveFailed;
     }
+    // The projected seed lies inside the physical limits. Intersect the trial
+    // with its trust region before evaluating either merit at this point.
+    auto x = trial.head(variables);
+    x = x.cwiseMax(results_.best_var_vals - results_.box_size).cwiseMin(results_.best_var_vals + results_.box_size);
     results_.new_var_vals = std::move(trial);
 
     // Calculate approximate QP merits (cheap)

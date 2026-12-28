@@ -239,6 +239,44 @@ TEST(PIQPSolverUnit, BoundsOnlyChangeKeepsTheSetup)  // NOLINT
   EXPECT_TRUE(solver.getSolution().isApprox(Eigen::Vector3d(0.5, 1.5, 2.0), kTol));
 }
 
+TEST(PIQPSolverUnit, RejectedUpdatesKeepTheSetup)  // NOLINT
+{
+  using Vector1d = Eigen::Matrix<double, 1, 1>;
+  PIQPSolver solver;
+  const auto A = makeMatrix(1, 1, { { 0, 0, 1.0 } });
+  Eigen::VectorXd x;
+  ASSERT_TRUE(solveQP(solver, Vector1d(-4.0), A, Vector1d(-1.0), Vector1d(1.0), x));
+  EXPECT_NEAR(x[0], 1.0, kTol);
+
+  // A dropped upper bound would move the minimizer of x^2 - 4x to 2.
+  const Vector1d bad(std::numeric_limits<double>::quiet_NaN());
+  EXPECT_FALSE(solver.updateUpperBound(bad));
+  ASSERT_TRUE(solver.solve());
+  EXPECT_TRUE(solver.reusedSetup());
+  EXPECT_NEAR(solver.getSolution()[0], 1.0, kTol);
+
+  EXPECT_FALSE(solver.updateLowerBound(bad));
+  EXPECT_FALSE(solver.updateBounds(Vector1d(0.0), bad));
+  EXPECT_FALSE(solver.updateBounds(bad, Vector1d(0.0)));
+  for (double value : { bad[0], kInf, -kInf })
+  {
+    const auto invalid = makeMatrix(1, 1, { { 0, 0, value } });
+    ASSERT_FALSE(solver.updateGradient(Vector1d(value)));
+    ASSERT_FALSE(solver.updateHessianMatrix(invalid));
+    ASSERT_FALSE(solver.updateLinearConstraintsMatrix(invalid));
+  }
+  ASSERT_FALSE(solver.updateHessianMatrix(makeMatrix(1, 1, { { 0, 0, std::numeric_limits<double>::max() } })));
+  ASSERT_TRUE(solver.solve());
+  EXPECT_TRUE(solver.reusedSetup());
+  EXPECT_NEAR(solver.getSolution()[0], 1.0, kTol);
+
+  // Reverse the objective to expose a partial write to the lower bound.
+  ASSERT_TRUE(solver.updateUpperBound(Vector1d(kInf)));
+  ASSERT_TRUE(solver.updateGradient(Vector1d(4.0)));
+  ASSERT_TRUE(solver.solve());
+  EXPECT_NEAR(solver.getSolution()[0], -1.0, kTol);
+}
+
 TEST(PIQPSolverUnit, NewGradientSetsUpAgain)  // NOLINT
 {
   PIQPSolver solver;
