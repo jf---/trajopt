@@ -158,6 +158,8 @@ DblVec PIQPModel::getVarValues(const VarVector& vars) const
   for (unsigned i = 0; i < vars.size(); ++i)
   {
     const std::size_t varind = vars[i].var_rep->index;
+    if (varind >= solution_.size())
+      throw SolutionUnavailable();
     out[i] = solution_[varind];
   }
   return out;
@@ -165,6 +167,7 @@ DblVec PIQPModel::getVarValues(const VarVector& vars) const
 
 CvxOptStatus PIQPModel::optimize()
 {
+  solution_.clear();
   update();
   const auto n = static_cast<Eigen::Index>(vars_.size());
 
@@ -238,10 +241,11 @@ CvxOptStatus PIQPModel::optimize()
     return CVX_FAILED;
   }
 
-  solution_ = DblVec(solver.result().x.data(), solver.result().x.data() + n);
-
   if (status == piqp::Status::PIQP_SOLVED)
+  {
+    solution_.assign(solver.result().x.data(), solver.result().x.data() + n);
     return CVX_SOLVED;
+  }
 
   TESSERACT_LOG_DEBUG("PIQP status: {}", piqp::status_to_string(status));
   if (status == piqp::Status::PIQP_PRIMAL_INFEASIBLE || status == piqp::Status::PIQP_DUAL_INFEASIBLE)

@@ -56,12 +56,42 @@ TEST(OSQPInterface, RejectsInaccurateBoundViolation)  // NOLINT
     const Var x = model->addVar("x", lower, 1.0);
     model->update();
     model->setObjective(exprMult(exprSquare(x), 0.5));
-    return model->optimize();
+    const auto status = model->optimize();
+    if (status != CVX_SOLVED)
+      EXPECT_THROW(model->getVarValue(x), SolutionUnavailable);
+    return status;
   };
 
   // The first primal iterate is zero. Only the relaxed termination check admits the second bound.
   EXPECT_EQ(solve(0.0), CVX_SOLVED);
   EXPECT_EQ(solve(2 * config->settings.eps_abs), CVX_FAILED);
+}
+
+TEST(OSQPInterface, FeasibleSeedIsNotConvergenceAtAResourceLimit)  // NOLINT
+{
+  auto problem = std::make_shared<OptProb>(ModelType::OSQP);
+  problem->createVariables({ "x" });
+  // There are no constraints, but zero is not the minimizer.
+  auto cost = ScalarOfVector::construct([](const Eigen::VectorXd& x) {
+    const double residual = x[0] - 3.0;
+    return residual * residual;
+  });
+  problem->addCost(std::make_shared<CostFromFunc>(cost, problem->getVars(), "quadratic"));
+
+  BasicTrustRegionSQP timed(problem);
+  timed.getParameters().max_time = 0;
+  timed.initialize({ 0.0 });
+  EXPECT_EQ(timed.optimize(), OPT_TIME_LIMIT);
+  EXPECT_EQ(timed.results().n_qp_solves, 0);
+  EXPECT_EQ(timed.x().front(), 0.0);
+
+  BasicTrustRegionSQP limited(problem);
+  limited.getParameters().max_iter = 1;
+  limited.initialize({ 0.0 });
+  EXPECT_EQ(limited.optimize(), OPT_SCO_ITERATION_LIMIT);
+  EXPECT_EQ(limited.results().n_qp_solves, 1);
+  EXPECT_GT(limited.x().front(), 0.0);
+  EXPECT_LT(limited.x().front(), 3.0);
 }
 
 TEST(OSQPInterface, FailedSolveAtMinimumTrustRegionIsNotConvergence)  // NOLINT

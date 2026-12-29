@@ -283,8 +283,8 @@ void OSQPModel::createOrUpdateSolver()
   if (osqp_workspace_ != nullptr)
   {
     const auto status_val = static_cast<int>(osqp_workspace_->info->status_val);
-    // Only warm start or update if the last optimzation was (almost) solved
-    if ((status_val == OSQP_SOLVED) || (status_val == OSQP_SOLVED_INACCURATE))
+    // A rejected iterate must not seed the next problem.
+    if (status_val == OSQP_SOLVED)
     {
       if (config_.update_workspace)
       {
@@ -440,6 +440,8 @@ DblVec OSQPModel::getVarValues(const VarVector& vars) const
   for (unsigned i = 0; i < vars.size(); ++i)
   {
     const std::size_t varind = vars[i].var_rep->index;
+    if (varind >= solution_.size())
+      throw SolutionUnavailable();
     out[i] = solution_[varind];
   }
   return out;
@@ -447,6 +449,7 @@ DblVec OSQPModel::getVarValues(const VarVector& vars) const
 
 CvxOptStatus OSQPModel::optimize()
 {
+  solution_.clear();
   update();
   try
   {
@@ -518,9 +521,9 @@ CvxOptStatus OSQPModel::optimize()
 
   if (retcode == 0)
   {
-    // opt += m_objective.affexpr.constant;
-    solution_ = DblVec(osqp_workspace_->solution->x, osqp_workspace_->solution->x + vars_.size());
-    auto status = static_cast<int>(osqp_workspace_->info->status_val);
+    const auto status = static_cast<int>(osqp_workspace_->info->status_val);
+    if (status == OSQP_SOLVED)
+      solution_.assign(osqp_workspace_->solution->x, osqp_workspace_->solution->x + vars_.size());
 
     if (OSQP_COMPARE_DEBUG_MODE)
     {

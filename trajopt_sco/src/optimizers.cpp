@@ -738,26 +738,20 @@ OptStatus BasicTrustRegionSQP::optimize()
 
   OptStatus retval = INVALID;
 
-  using Clock = std::chrono::high_resolution_clock;
+  using Clock = std::chrono::steady_clock;
   auto start_time = Clock::now();
 
   for (int merit_increases = 0; merit_increases < param_.max_merit_coeff_increases; ++merit_increases)
   { /* merit adjustment loop */
     for (int iter = 1;; ++iter)
     { /* sqp loop */
-      const double elapsed_time = std::chrono::duration<double, std::milli>(Clock::now() - start_time).count() / 1000.0;
-      if (elapsed_time > param_.max_time)
+      const double elapsed_time = std::chrono::duration<double>(Clock::now() - start_time).count();
+      if (elapsed_time >= param_.max_time)
       {
         TESSERACT_LOG_INFO("Elapsed time {} has exceeded max time {}", elapsed_time, param_.max_time);
         retval = OPT_TIME_LIMIT;
 
-        if (results_.cnt_viols.empty() || vecMax(results_.cnt_viols) < param_.cnt_tolerance)
-        {
-          retval = OPT_CONVERGED;
-          if (!results_.cnt_viols.empty())
-            TESSERACT_LOG_INFO("woo-hoo! constraints are satisfied (to tolerance {:.2e})", param_.cnt_tolerance);
-        }
-
+        // Feasibility alone does not establish convergence of the objective.
         goto cleanup;
       }
       callCallbacks();
@@ -933,13 +927,7 @@ OptStatus BasicTrustRegionSQP::optimize()
         TESSERACT_LOG_INFO("iteration limit");
         retval = OPT_SCO_ITERATION_LIMIT;
 
-        if (results_.cnt_viols.empty() || vecMax(results_.cnt_viols) < param_.cnt_tolerance)
-        {
-          retval = OPT_CONVERGED;
-          if (!results_.cnt_viols.empty())
-            TESSERACT_LOG_INFO("woo-hoo! constraints are satisfied (to tolerance {:.2e})", param_.cnt_tolerance);
-        }
-
+        // Feasibility alone does not establish convergence of the objective.
         goto cleanup;
       }
     } /* sqp loop */

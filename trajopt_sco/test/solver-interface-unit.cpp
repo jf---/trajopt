@@ -90,6 +90,32 @@ TEST_P(SolverInterface, ConcurrentBoundedVariables)  // NOLINT
     EXPECT_LT(model->getVarValue(var), -0.5);
 }
 
+TEST(SolverInterface, InfeasibleSolveInvalidatesCachedPrimalValues)  // NOLINT
+{
+  for (const auto type : availableSolvers())
+  {
+    // These adapters keep their own copies of the primal point.
+    if (type == ModelType::OSQP || type == ModelType::PIQP || type == ModelType::QPOASES)
+    {
+      SCOPED_TRACE(::testing::Message() << type);
+      auto model = createModel(type);
+      const auto x = model->addVar("x", -1, 1);
+      model->update();
+      model->setObjective(exprSquare(x));
+      ASSERT_EQ(model->optimize(), CVX_SOLVED);
+      EXPECT_NO_THROW(model->getVarValue(x));
+      const auto impossible = model->addEqCnt(exprSub(AffExpr(x), 2), "outside");
+      model->update();
+      ASSERT_NE(model->optimize(), CVX_SOLVED);
+      EXPECT_THROW(model->getVarValue(x), SolutionUnavailable);
+      model->removeCnt(impossible);
+      model->update();
+      ASSERT_EQ(model->optimize(), CVX_SOLVED);
+      EXPECT_NO_THROW(model->getVarValue(x));
+    }
+  }
+}
+
 TEST_P(SolverInterface, setup_problem)  // NOLINT
 {
   const Model::Ptr solver = createModel(GetParam());

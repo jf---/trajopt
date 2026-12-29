@@ -5,6 +5,7 @@ TRAJOPT_IGNORE_WARNINGS_PUSH
 #include <cassert>
 #include <cstdint>
 #include <iosfwd>
+#include <stdexcept>
 #include <string>
 #include <vector>
 #include <memory>
@@ -42,6 +43,13 @@ enum CvxOptStatus : std::uint8_t
   CVX_SOLVED,
   CVX_INFEASIBLE,
   CVX_FAILED
+};
+
+/** @brief A cached primal point is available only after a successful solve. */
+class SolutionUnavailable : public std::logic_error
+{
+public:
+  SolutionUnavailable() : std::logic_error("No successful solution for the requested variable") {}
 };
 
 /** @brief Convex optimization problem

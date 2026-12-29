@@ -219,6 +219,8 @@ DblVec qpOASESModel::getVarValues(const VarVector& vars) const
   for (std::size_t i = 0; i < vars.size(); ++i)
   {
     const std::size_t varind = vars[i].var_rep->index;
+    if (varind >= solution_.size())
+      throw SolutionUnavailable();
     out[i] = solution_[varind];
   }
   return out;
@@ -226,6 +228,7 @@ DblVec qpOASESModel::getVarValues(const VarVector& vars) const
 
 CvxOptStatus qpOASESModel::optimize()
 {
+  solution_.clear();
   update();
   updateObjective();
   updateConstraints();
@@ -252,10 +255,12 @@ CvxOptStatus qpOASESModel::optimize()
 
   if (val == qpOASES::SUCCESSFUL_RETURN)
   {
-    // opt += m_objective.affexpr.constant;
-    solution_.resize(vars_.size(), 0.);
-    //    val = qpoases_problem_->getPrimalSolution(solution_.data());
-    qpoases_problem_->getPrimalSolution(solution_.data());
+    solution_.resize(vars_.size());
+    if (qpoases_problem_->getPrimalSolution(solution_.data()) != qpOASES::SUCCESSFUL_RETURN)
+    {
+      solution_.clear();
+      return CVX_FAILED;
+    }
     return CVX_SOLVED;
   }
 
